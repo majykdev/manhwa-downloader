@@ -11,7 +11,10 @@ const generic = require("../scraper/generic");
 const asura = require("../scraper/asura");
 const atsu = require("../scraper/atsu");
 const { discoveryStore } = require("../jobs/discoveryStore");
-const { runJob, buildPdf, buildCbz, selectedFormats } = require("../jobs/runner");
+const { runJob, buildPdf, buildCbz } = require("../jobs/runner");
+const { selectedFormats } = require("../jobs/formats");
+const { providerReliability } = require("../jobs/providerReliability");
+const { validateArtifact, validationReasons } = require("../jobs/artifactValidation");
 const {
   normalizeChapterRange,
   logicalChapterNumber,
@@ -32,6 +35,52 @@ const { persistence } = require("../jobs/persistence");
 
 function asyncHandler(fn) {
   return (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+}
+
+function openArtifact(filePath) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, "r");
+  } catch (err) {
+    return { error: err };
+  }
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) {
+      fs.closeSync(fd);
+      const error = new Error("Artifact is not a regular file.");
+      error.code = "ENOENT";
+      return { error };
+    }
+    return { fd, stat };
+  } catch (err) {
+    try {
+      fs.closeSync(fd);
+    } catch {}
+    return { error: err };
+  }
+}
+
+function streamArtifact(res, filePath, filename, format, fd, stat, done) {
+  const stream = fs.createReadStream(filePath, { fd, autoClose: true });
+  let settled = false;
+  const finish = (err) => {
+    if (settled) return;
+    settled = true;
+    if (err && !stream.destroyed) stream.destroy();
+    done(err || null);
+  };
+  res.status(200);
+  res.attachment(filename);
+  res.type(format === "cbz" ? "application/zip" : "application/pdf");
+  res.setHeader("Content-Length", stat.size);
+  stream.on("error", finish);
+  res.on("error", finish);
+  res.on("finish", () => finish(null));
+  res.on("close", () => {
+    if (!res.writableFinished) finish(new Error("Download connection closed early."));
+  });
+  stream.pipe(res);
 }
 
 function normalizeBoolean(value, fallback) {
@@ -255,6 +304,9 @@ function publicDiscovery(discovery, token) {
   const chapters = (discovery.chapters || [])
     .filter((group) => includePreviewGroup(group, discovery.requestedRange || {}))
     .map(publicPreviewGroup);
+  const reliability = providerReliability.summary(
+    (discovery.providers || []).map((provider) => provider.id),
+  );
 
   return {
     supported: true,
@@ -263,7 +315,10 @@ function publicDiscovery(discovery, token) {
     title: discovery.title,
     coverUrl: discovery.coverUrl || null,
     medium: discovery.medium || null,
-    providers: (discovery.providers || []).map((provider) => ({ ...provider })),
+    providers: (discovery.providers || []).map((provider) => ({
+      ...provider,
+      reliability: reliability[provider.id] || null,
+    })),
     chapters,
     chapterNumbers: discoveryChapterNumbers(discovery, chapters),
     defaults: {
@@ -776,7 +831,7 @@ function createApiRouter(store) {
       if (job.status !== "complete" && job.status !== "failed") {
         return res.status(409).json({ error: "Job has not finished yet." });
       }
-      if (job.tempCleaned) {
+      if (job.tempCleaned || job.validation?.status === "invalid") {
         job.tempCleaned = false;
         job.resumable = false;
         job.hasPrologue = false;
@@ -784,6 +839,10 @@ function createApiRouter(store) {
         job.currentPage = 0;
         job.skipped = 0;
         job.locked = 0;
+        job.pdfPath = null;
+        job.cbzPath = null;
+        job.artifacts = { pdf: null, cbz: null };
+        job.validation = { status: "not-built", reasons: [], checkedAt: null };
         for (const data of Object.values(job.chapters || {})) {
           data.status = "pending";
           data.pagesDone = 0;
@@ -913,13 +972,68 @@ function createApiRouter(store) {
       const title = job.title || job.slug || "comic";
 
       const finalPath = artifactPath(job, format);
-      if (job.status === "complete" && finalPath && fs.existsSync(finalPath)) {
+      if (job.status === "complete" && finalPath) {
+        if (!fs.existsSync(finalPath)) {
+          return res.status(409).json({
+            code: "ARTIFACT_MISSING",
+            error: `The final ${format.toUpperCase()} export is missing on disk.`,
+          });
+        }
+        let validation = job.validation;
+        if (!validation || validation.status === "not-built" || validation.status == null) {
+          let checked;
+          try {
+            checked = await validateArtifact(finalPath, format, {
+              pages: job.pdfPageCount || 0,
+              entries: job.cbzEntryCount || 0,
+            });
+          } catch (err) {
+            return res.status(409).json({
+              code: "ARTIFACT_UNREADABLE",
+              error: `Could not validate the final ${format.toUpperCase()} export: ${err.message}`,
+            });
+          }
+          validation = {
+            status: checked.ok ? "valid" : "invalid",
+            reasons: validationReasons(checked),
+            checkedAt: checked.checkedAt,
+            formats: { ...(job.validation?.formats || {}), [format]: checked.ok ? "valid" : "invalid" },
+          };
+          job.validation = validation;
+        }
+        if (validation.status === "invalid") {
+          return res.status(409).json({
+            code: "ARTIFACT_INVALID",
+            error: `The final ${format.toUpperCase()} export failed validation.`,
+            validation,
+          });
+        }
         const filename = `${baseName}.${ext}`;
-        if (format === "cbz") debugCbzDownloaded(job.id, title, filename);
-        else debugPdfDownloaded(job.id, title, filename);
-        return res.download(finalPath, filename, (err) => {
-          if (!err) clearJobTempFiles(job);
+        const opened = openArtifact(finalPath);
+        if (opened.error) {
+          const missing = opened.error.code === "ENOENT";
+          return res.status(409).json({
+            code: missing ? "ARTIFACT_MISSING" : "ARTIFACT_UNREADABLE",
+            error: missing
+              ? `The final ${format.toUpperCase()} export is missing on disk.`
+              : `Could not open the final ${format.toUpperCase()} export: ${opened.error.message}`,
+          });
+        }
+        store.beginDownload(job);
+        return streamArtifact(res, finalPath, filename, format, opened.fd, opened.stat, (err) => {
+          store.endDownload(job);
+          if (err) {
+            debugLog("error", `Failed to send ${format.toUpperCase()} for job ${job.id}: ${err.code || err.message}`);
+            return;
+          }
+          if (format === "cbz") debugCbzDownloaded(job.id, title, filename);
+          else debugPdfDownloaded(job.id, title, filename);
+          clearJobTempFiles(job);
         });
+      }
+
+      if (!selectedFormats(job).includes(format)) {
+        return res.status(409).json({ error: `${format.toUpperCase()} export is not selected for this job.` });
       }
 
       const snap = store.snapshot(job.id);
@@ -943,10 +1057,14 @@ function createApiRouter(store) {
           store.setDownloadPause(job, false);
         }
         const filename = `${baseName}-partial.${ext}`;
-        if (format === "cbz") debugCbzDownloaded(job.id, title, filename);
-        else debugPdfDownloaded(job.id, title, filename);
         return res.download(partialPath, filename, (err) => {
-          if (err) return;
+          if (err) {
+            debugLog("error", `Failed to send partial ${format.toUpperCase()} for job ${job.id}: ${err.message}`);
+          } else if (format === "cbz") {
+            debugCbzDownloaded(job.id, title, filename);
+          } else {
+            debugPdfDownloaded(job.id, title, filename);
+          }
           job.partialPaths = (job.partialPaths || []).filter((p) => p !== partialPath);
           try {
             fs.rmSync(partialPath, { force: true });

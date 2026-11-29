@@ -46,9 +46,20 @@ function createPersistence(dataDir = config.DATA_DIR) {
         job.pauseWaiters = [];
         job.userPaused = false;
         job.downloadPaused = false;
+        job.activeDownloads = 0;
         job.chapters ||= {};
         job.partialPaths ||= [];
         job.log ||= [];
+        job.artifacts ||= { pdf: null, cbz: null };
+        job.validation ||= { status: "not-built", reasons: [], checkedAt: null };
+        job.warnings ||= [];
+        job.providers ||= [];
+        job.sourceUrls ||= [];
+        job.settingsSnapshot ||= job.settings || null;
+        job.pdfPageCount ||= 0;
+        job.cbzEntryCount ||= 0;
+        job.imageCount ||= 0;
+        job.chaptersInExport ||= 0;
         jobs.push(job);
       } catch {}
     }

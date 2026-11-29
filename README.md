@@ -94,6 +94,7 @@ npm ci
 npm start          # http://localhost:3001
 npm run dev        # auto-reload
 npm test           # offline tests against saved HTML fixtures
+npm run cleanup    # clear stale temp files, keeping final PDF/CBZ exports
 ```
 
 ## Features
@@ -163,7 +164,7 @@ Extra chapters can be added manually with numbers inferred from their URLs when 
 <details>
 <summary>Provider selection</summary>
 
-For atsu.moe, providers can be enabled/disabled and reordered, with per-chapter and per-part overrides. Missing selected parts fall back automatically to any available provider.
+For atsu.moe, providers can be enabled/disabled and reordered, with per-chapter and per-part overrides. Missing selected parts fall back automatically to any available provider. Recent success/skip/failure counts from server-wide job history are shown as reliability hints.
 </details>
 
 <details>
@@ -272,6 +273,18 @@ Multiple jobs can be created with the `+` button and run in parallel; job rows s
 </details>
 
 <details>
+<summary>Queue import</summary>
+
+The **Import queue** button accepts a newline-separated list of series or chapter URLs. Each valid, unused URL is discovered sequentially and added as a review-ready draft; skipped entries are reported with a reason.
+</details>
+
+<details>
+<summary>Duplicate warning</summary>
+
+Starting a job with the same series key and chapter set as an archive record or live job opens a warning with **Go to archive**, **Cancel**, and **Continue anyway** choices.
+</details>
+
+<details>
 <summary>Refresh persistence</summary>
 
 Active jobs and editable drafts persist across browser refreshes through `sessionStorage`, and background jobs continue running. Job checkpoints are also stored on disk so interrupted jobs can be resumed after a server restart.
@@ -292,13 +305,19 @@ The `×` action pauses a running job before archiving it, or archives a finished
 <details>
 <summary>Auto archive</summary>
 
-Downloading the final PDF or CBZ from a job also archives it.
+Downloading the final PDF or CBZ from a job also archives it. A short aria-live receipt reports the saved filename, format, chapter count, and page/entry count after each download.
 </details>
 
 <details>
 <summary>Archive storage</summary>
 
-The Archive section is collapsed by default and stores records in `localStorage`.
+The Archive section is collapsed by default and stores records in `localStorage`. Archived jobs keep URL, payload, review, source, provider, validation, and artifact-count metadata for reruns, updates, and manifests.
+</details>
+
+<details>
+<summary>Export manifests</summary>
+
+Completed jobs, detail views, and archive rows offer generated JSON and TXT manifests with source URLs, chapter URLs, overrides, providers, settings snapshots, artifact validation, warnings, and counts.
 </details>
 
 <details>
@@ -389,7 +408,16 @@ Detected covers come from Asura/Atsu selectors or generic metadata; a found cove
 
 The PDF is written with `pdfkit` directly to disk, keeping only prepared images
 in memory so large books do not exhaust the process. The CBZ is written with
-`archiver` and includes the prepared image files in chapter order.
+`archiver` and includes the prepared image files in chapter order. Final downloads
+stream from an already-open file descriptor, and active downloads block TTL
+cleanup until the response finishes, so cleanup cannot race the transfer and
+produce a `Not Found` send error.
+</details>
+
+<details>
+<summary>Artifact validation</summary>
+
+Final PDF/CBZ files are written to a temporary file, structurally validated, and atomically renamed only after validation passes. Incomplete or corrupt final artifacts are not offered for download; API downloads return `409 ARTIFACT_INVALID` when validation fails, `409 ARTIFACT_MISSING` when a completed export is absent from disk, and `409 ARTIFACT_UNREADABLE` when it cannot be opened.
 </details>
 
 <details>
@@ -421,7 +449,7 @@ While a job is running, `/api/jobs/:id/download?format=pdf|cbz` builds a partial
 <details>
 <summary>TTL cleanup</summary>
 
-Finished jobs, PDF/CBZ files, and temporary images are deleted after `JOB_TTL_MS` (default one hour).
+Finished jobs, PDF/CBZ files, and temporary images are deleted after `JOB_TTL_MS` (default one hour). The server also clears stale atomic-write temp files, partial exports, completed-job temp images, and orphan temp directories on startup and during its sweep; run `npm run cleanup` to clear them immediately without deleting final PDF/CBZ exports, running-job data, or job metadata.
 </details>
 
 </details>
@@ -474,16 +502,16 @@ shared store before scaling horizontally.
 
 | Method | Path | Description |
 | --- | --- | --- |
-| `POST` | `/api/discover` | Body `{ "url": "...", "startChapter": 37, "endChapter": null, "settings": { ... } }` → detected kind, short-lived `discoveryToken`, chapter preview, chapter numbers, cover URL, and Atsu provider options. |
+| `POST` | `/api/discover` | Body `{ "url": "...", "startChapter": 37, "endChapter": null, "settings": { ... } }` → detected kind, short-lived `discoveryToken`, chapter preview, chapter numbers, cover URL, Atsu provider options, and per-provider reliability summaries. |
 | `POST` | `/api/covers` | Body `{ "dataUrl": "data:image/jpeg;base64,..." }` → `{ "coverToken" }` for a locally uploaded cover image. |
 | `POST` | `/api/scrape` | Body `{ "discoveryToken": "...", "chapterUrlOverrides": {}, "addedChapters": [{ "number": 58, "url": "..." }], "coverUrl": "...", "coverToken": "...", "includeChapterKeys": [58, 59], "seriesKey": "asura:example", "sourceOrder": [], "enabledSourceIds": [], "chapterOverrides": {}, "settings": { ... } }` → `{ "jobId" }`. Also accepts the legacy direct-url body. `includeChapterKeys` exports only those logical chapters. Responds `422 NEED_FIRST_CHAPTER` when no chapter list is found and `400` when no chapter matches the range. |
 | `POST` | `/api/jobs/:id/continue` | Resumes a saved job from its last completed chapters, including jobs interrupted by a restart. |
 | `POST` | `/api/jobs/:id/retry` | Re-scrapes selected retryable chapters (all skipped failures except locked/premium) and rebuilds the selected PDF/CBZ outputs using the current job settings. Body `{ "chapterKeys": [3, 7] }` is optional. |
 | `POST` | `/api/jobs/:id/pause` | Pauses a running job and returns a paused snapshot. |
 | `POST` | `/api/jobs/:id/resume` | Resumes a paused job. |
-| `GET` | `/api/jobs/:id` | Job snapshot: phase, status, chapter progress, completed count, pages, skips, log, speed/throttle state, settings, and PDF/CBZ download URLs. |
+| `GET` | `/api/jobs/:id` | Job snapshot: phase, status, chapter progress, completed count, pages, skips, log, speed/throttle state, settings, provider names/IDs, source URLs, artifact paths/sizes/counts, validation state, warnings, and PDF/CBZ download URLs. |
 | `GET` | `/api/jobs/:id/events` | SSE stream of job snapshots. |
-| `GET` | `/api/jobs/:id/download` | Streams the complete PDF by default; `?format=cbz` streams CBZ and `?format=pdf` streams PDF. While running, builds the selected partial file from chapters already done. |
+| `GET` | `/api/jobs/:id/download` | Streams the complete PDF by default; `?format=cbz` streams CBZ and `?format=pdf` streams PDF. While running, builds the selected partial file from chapters already done. Completed exports return `409 ARTIFACT_INVALID`, `409 ARTIFACT_MISSING`, or `409 ARTIFACT_UNREADABLE` when the final file is invalid, absent, or unreadable. |
 | `GET` | `/api/debug/log` | Recent structured debug entries for the UI debug window. |
 | `GET` | `/api/debug/events` | SSE stream of new debug entries. |
 | `GET` | `/health` | Health check for platform probes and `deploy.command`. |
@@ -504,7 +532,7 @@ or deployment platform's environment. Key knobs:
 - `JOB_TTL_MS` (3600000) — how long finished jobs, PDF/CBZ files, and temporary files are kept before deletion.
 - `JS_RENDER_ENABLED` (true), `JS_RENDER_TIMEOUT_MS` (30000), `JS_RENDER_SCROLLS` (10) — Playwright fallback for JS-driven pages.
 - `TLS_IMPERSONATION_ENABLED` (true), `CAPTCHA_GRACE_MS` (8000) — TLS/HTTP2 impersonation fallback and captcha detection grace period.
-- `MANHWA_DOWNLOADER_DATA_DIR` (`~/.manhwa-downloader`) — directory for saved job checkpoints and uploaded cover images.
+- `MANHWA_DOWNLOADER_DATA_DIR` (`~/.manhwa-downloader`) — directory for saved job checkpoints, uploaded cover images, and server-wide provider reliability history.
 - `COVER_UPLOAD_MAX_BYTES` (5242880) — maximum decoded size of an uploaded cover image.
 - `API_JSON_LIMIT` (`8mb`) — maximum JSON request body size, allowing base64 cover uploads.
 

@@ -14,6 +14,8 @@ const chapterListBox = document.getElementById("chapter-list");
 const downloadBox = document.getElementById("download");
 const downloadLink = document.getElementById("download-link");
 const downloadCbzLink = document.getElementById("download-cbz-link");
+const downloadReceipt = document.getElementById("download-receipt");
+const detailManifests = document.getElementById("detail-manifests");
 const imageResolutionInput = document.getElementById("image-resolution");
 const imageResolutionValue = document.getElementById("image-resolution-value");
 const jobActionsBox = document.getElementById("job-actions");
@@ -73,6 +75,18 @@ const retryModal = document.getElementById("retry-modal");
 const retryListBox = document.getElementById("retry-list");
 const retryCancelBtn = document.getElementById("retry-cancel");
 const retrySelectedBtn = document.getElementById("retry-selected");
+const duplicateModal = document.getElementById("duplicate-modal");
+const duplicateText = document.getElementById("duplicate-text");
+const duplicateArchiveBtn = document.getElementById("duplicate-archive");
+const duplicateCancelBtn = document.getElementById("duplicate-cancel");
+const duplicateContinueBtn = document.getElementById("duplicate-continue");
+const jobsImportBtn = document.getElementById("jobs-import");
+const importModal = document.getElementById("import-modal");
+const importText = document.getElementById("import-text");
+const importProgress = document.getElementById("import-progress");
+const importIssues = document.getElementById("import-issues");
+const importCancelBtn = document.getElementById("import-cancel");
+const importStartBtn = document.getElementById("import-start");
 
 const settingsBtn = document.getElementById("settings-btn");
 const settingsMenu = document.getElementById("settings-menu");
@@ -96,6 +110,21 @@ const ARCHIVE_LIMIT = 100;
 const SERIES_LIMIT = 100;
 const COVER_UPLOAD_MAX_BYTES = 5 * 1024 * 1024;
 const ACTIVE_JOB_KEY = "manhwa-downloader-active-job";
+const IMPORT_MAX_URLS = 20;
+const ARCHIVE_META_FIELDS = [
+  "artifacts",
+  "validation",
+  "warnings",
+  "providers",
+  "providerIds",
+  "sourceUrls",
+  "settingsSnapshot",
+  "pdfPageCount",
+  "cbzEntryCount",
+  "imageCount",
+  "chaptersInExport",
+];
+const archiveStartMeta = new Map();
 const DEFAULT_SETTINGS = {
   startChapter: "",
   endChapter: "",
@@ -130,6 +159,9 @@ let pendingArchiveDeleteId = null;
 let currentDetailGapKeys = [];
 let lastArchiveRenderCount = null;
 let archiveDiscoveryActive = 0;
+let pendingDuplicate = null;
+let pendingImport = null;
+let modalReturnFocus = null;
 const jobs = new Map();
 const chapterRows = new Map();
 const archiveDiscoveryCache = new Map();
@@ -137,6 +169,42 @@ const archiveDiscoveryQueue = [];
 
 function show(el) { el.classList.remove("hidden"); }
 function hide(el) { el.classList.add("hidden"); }
+
+function activeModalElement() {
+  for (const modal of [duplicateModal, importModal, retryModal, archiveDeleteModal, settingsModal]) {
+    if (modal && !modal.classList.contains("hidden")) return modal;
+  }
+  return null;
+}
+
+function rememberModalFocus() {
+  modalReturnFocus = document.activeElement;
+}
+
+function restoreModalFocus() {
+  if (modalReturnFocus && document.contains(modalReturnFocus)) modalReturnFocus.focus();
+  modalReturnFocus = null;
+}
+
+function trapModalFocus(event, modal) {
+  const focusables = [...modal.querySelectorAll("button:not([disabled]), textarea:not([disabled]), input:not([disabled]), a[href], [tabindex]:not([tabindex='-1'])")]
+    .filter((el) => el.offsetParent !== null);
+  if (focusables.length === 0) return;
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  if (!modal.contains(document.activeElement)) {
+    event.preventDefault();
+    first.focus();
+    return;
+  }
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
+}
 
 function fitSourceTitle() {
   if (!sourcesTitle || sourcesTitle.clientWidth === 0) return;
@@ -242,7 +310,10 @@ function openSettings() {
 
 function closeSettings() {
   hide(settingsMenu);
-  hide(settingsModal);
+  if (!settingsModal.classList.contains("hidden")) {
+    hide(settingsModal);
+    restoreModalFocus();
+  }
   closeAllSelects();
   pendingConcurrency = null;
   draftSettings = { ...settings };
@@ -307,6 +378,7 @@ function setupCustomSelect(key) {
       const value = option.dataset.value;
       if (key === "concurrency" && (value === "3" || value === "4") && String(draftSettings.concurrency) !== value) {
         pendingConcurrency = value;
+        modalReturnFocus = trigger;
         show(settingsModal);
         settingsModalConfirm.focus();
         return;
@@ -351,6 +423,7 @@ settingsModalCancel.addEventListener("click", (event) => {
   event.stopPropagation();
   pendingConcurrency = null;
   hide(settingsModal);
+  restoreModalFocus();
   renderSettings();
 });
 settingsModalConfirm.addEventListener("click", (event) => {
@@ -358,6 +431,7 @@ settingsModalConfirm.addEventListener("click", (event) => {
   if (pendingConcurrency) applySetting("concurrency", pendingConcurrency);
   pendingConcurrency = null;
   hide(settingsModal);
+  restoreModalFocus();
 });
 startChapterInput.addEventListener("input", () => applySetting("startChapter", startChapterInput.value.trim()));
 endChapterInput.addEventListener("input", () => applySetting("endChapter", endChapterInput.value.trim()));
@@ -373,6 +447,14 @@ setupCustomSelect("delay");
 setupCustomSelect("globalThrottleProfile");
 
 document.addEventListener("click", (event) => {
+  if (!duplicateModal.classList.contains("hidden")) {
+    if (event.target === duplicateModal) closeDuplicateModal();
+    return;
+  }
+  if (!importModal.classList.contains("hidden")) {
+    if (event.target === importModal) closeImportModal();
+    return;
+  }
   if (!retryModal.classList.contains("hidden")) {
     if (event.target === retryModal) closeRetryModal();
     return;
@@ -386,6 +468,7 @@ document.addEventListener("click", (event) => {
     if (!settingsModal.contains(event.target) && !clickedSelect) {
       pendingConcurrency = null;
       hide(settingsModal);
+      restoreModalFocus();
       renderSettings();
     }
     return;
@@ -405,7 +488,20 @@ document.addEventListener("click", (event) => {
 });
 
 document.addEventListener("keydown", (event) => {
+  const modal = activeModalElement();
+  if (event.key === "Tab") {
+    if (modal) trapModalFocus(event, modal);
+    return;
+  }
   if (event.key !== "Escape") return;
+  if (!duplicateModal.classList.contains("hidden")) {
+    closeDuplicateModal();
+    return;
+  }
+  if (!importModal.classList.contains("hidden")) {
+    closeImportModal();
+    return;
+  }
   if (!retryModal.classList.contains("hidden")) {
     closeRetryModal();
     return;
@@ -417,6 +513,7 @@ document.addEventListener("keydown", (event) => {
   if (!settingsModal.classList.contains("hidden")) {
     pendingConcurrency = null;
     hide(settingsModal);
+    restoreModalFocus();
     renderSettings();
     return;
   }
@@ -961,7 +1058,11 @@ function buildScrapePayload(overrides = {}) {
   if (!reviewState || !reviewState.token) {
     throw new Error("This chapter preview expired. Search again.");
   }
+  const draft = activeDraft();
+  const sourceUrl = draft?.url || urlInput.value.trim() || null;
   const extra = {
+    url: sourceUrl,
+    seriesKey: draft?.seriesKey || (sourceUrl ? seriesKeyFromUrl(sourceUrl) : null),
     discoveryToken: reviewState.token,
     chapterUrlOverrides: { ...reviewState.overrides },
     addedChapters: reviewState.chapters
@@ -1035,6 +1136,14 @@ function resetDetailState() {
   hide(chapterListBox);
   hide(logBox);
   hide(downloadBox);
+  if (detailManifests) {
+    detailManifests.innerHTML = "";
+    hide(detailManifests);
+  }
+  if (downloadReceipt) {
+    downloadReceipt.textContent = "";
+    hide(downloadReceipt);
+  }
   hide(jobActionsBox);
   hide(retryBox);
   hide(resumeBox);
@@ -1136,10 +1245,13 @@ function maxChapterNumber(snap) {
 
 function detailDownloads(snap) {
   const fallbackPartial = Boolean(snap?.partialDownload);
+  const configured = String(snap?.settings?.exportFormat || "").toLowerCase();
+  const allowed = ["pdf", "cbz"].includes(configured) ? configured : null;
   const result = {};
   const add = (format, url, partial) => {
     const normalized = String(format || "pdf").toLowerCase();
     if (!url || !["pdf", "cbz"].includes(normalized) || result[normalized]) return;
+    if (allowed && normalized !== allowed) return;
     result[normalized] = { url, partial: Boolean(partial) };
   };
   if (Array.isArray(snap?.downloads)) {
@@ -1168,10 +1280,329 @@ function downloadActionHtml(downloads, attribute, id, className) {
     const entry = downloads[format];
     if (!entry) continue;
     links.push(
-      `<a class="${className}" href="${escapeHtml(entry.url)}" data-${attribute}="${escapeHtml(id)}" data-format="${format}" download>${downloadLabel(format, entry.partial)}</a>`,
+      `<a class="${className}" href="${escapeHtml(entry.url)}" data-${attribute}="${escapeHtml(id)}" data-format="${format}" data-partial="${entry.partial ? "true" : "false"}" download>${downloadLabel(format, entry.partial)}</a>`,
     );
   }
   return links.join("");
+}
+
+function fallbackDownloadName(id, format, partial) {
+  const state = jobs.get(id);
+  const record = archiveRecord(id);
+  const raw = state?.snap?.title || record?.title || state?.title || "comic";
+  const base = String(raw).replace(/[\\/:*?"<>|]+/g, "_").trim() || "comic";
+  const ext = format === "cbz" ? "cbz" : "pdf";
+  return `${base}${partial ? "-partial" : ""}.${ext}`;
+}
+
+function responseDownloadName(res, fallback) {
+  const disposition = res.headers?.get?.("content-disposition") || "";
+  const encoded = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+  if (encoded) {
+    try {
+      return decodeURIComponent(encoded[1].trim());
+    } catch {}
+  }
+  const plain = disposition.match(/filename="?([^";]+)"?/i);
+  return plain ? plain[1].trim() : fallback;
+}
+
+function receiptSource(id) {
+  const state = id ? jobs.get(id) : jobs.get(activeJobId);
+  const record = id ? archiveRecord(id) : archiveRecord(activeArchiveId);
+  return {
+    snap: state?.snap || record?.detail || null,
+    detail: record?.detail || null,
+    state: state || null,
+    record: record || null,
+  };
+}
+
+function showDownloadReceipt({ filename, format = "pdf", partial = false, id = null } = {}) {
+  if (!downloadReceipt) return;
+  const source = receiptSource(id);
+  const { snap, detail, state, record } = source;
+  const formatLabel = format === "cbz" ? "CBZ" : "PDF";
+  const chapterCount = Number(
+    detail?.chaptersInExport ?? snap?.chaptersInExport ?? record?.chaptersInExport ??
+      snap?.totalChapters ?? record?.totalChapters ?? state?.chapterCount ?? 0,
+  ) || 0;
+  const count = Number(
+    format === "cbz"
+      ? detail?.cbzEntryCount ?? snap?.cbzEntryCount ?? record?.cbzEntryCount ?? snap?.imageCount ?? snap?.pages ?? 0
+      : detail?.pdfPageCount ?? snap?.pdfPageCount ?? record?.pdfPageCount ?? snap?.imageCount ?? snap?.pages ?? 0,
+  ) || 0;
+  const details = [
+    `${partial ? "partial" : "final"} ${formatLabel}`,
+    chapterCount > 0 ? `${chapterCount} chapter${chapterCount === 1 ? "" : "s"}` : null,
+    count > 0 ? `${count} ${format === "cbz" ? (count === 1 ? "entry" : "entries") : count === 1 ? "page" : "pages"}` : null,
+  ].filter(Boolean);
+  const time = new Date().toLocaleTimeString();
+  const message = `Download started at ${time}: ${filename || "file"} was saved as a ${details.join(", ")}.`;
+  downloadReceipt.textContent = message;
+  show(downloadReceipt);
+  debugClient("info", message);
+}
+
+async function downloadFile(link, id, options = {}) {
+  const format = link.dataset.format || options.format || "pdf";
+  const partial = link.dataset.partial === "true" || Boolean(options.partial);
+  const url = link.href || options.url;
+  const fallback = options.filename || fallbackDownloadName(id, format, partial);
+  let res;
+  try {
+    res = await fetch(url, { credentials: "same-origin" });
+  } catch (err) {
+    debugClient("error", `Download request failed: ${err.message}`);
+    setError("Network error while downloading the file.");
+    return;
+  }
+  if (!res.ok) {
+    const body = await readJson(res);
+    handleErrorResponse(res, body);
+    return;
+  }
+  let blob;
+  try {
+    blob = await res.blob();
+  } catch (err) {
+    debugClient("error", `Could not read downloaded file: ${err.message}`);
+    setError("Could not read the downloaded file.");
+    return;
+  }
+  const objectUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = objectUrl;
+  anchor.download = responseDownloadName(res, fallback);
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  const receipt = { filename: anchor.download, format, partial, id };
+  showDownloadReceipt(receipt);
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+  if (!partial && options.onComplete) {
+    try {
+      await options.onComplete(receipt);
+    } catch (err) {
+      debugClient("error", `Download completion failed: ${err.message}`);
+    }
+  }
+}
+
+async function downloadFromDetailLink(link) {
+  if (!link || !link.href || link.href === "#") return;
+  const id = activeJobId;
+  await downloadFile(link, id, {
+    onComplete:
+      id && jobs.get(id) && !jobs.get(id).draft
+        ? async (receipt) => {
+            try {
+              await archiveJob(id, { archivedBy: "download" });
+            } finally {
+              showDownloadReceipt(receipt);
+            }
+          }
+        : null,
+  });
+}
+
+function manifestSource(id) {
+  const state = jobs.get(id) || (id ? null : jobs.get(activeJobId));
+  const record = archiveRecord(id) || (id ? null : archiveRecord(activeArchiveId));
+  const activeId = id || activeJobId || activeArchiveId || null;
+  const captured = activeId ? archiveStartMeta.get(activeId) : null;
+  if (!state && !record && !captured) return null;
+  const snap = state?.snap || record?.detail || null;
+  return {
+    id: activeId,
+    title: snap?.title || record?.title || captured?.title || state?.title || "Untitled export",
+    url: state?.url || captured?.url || record?.url || urlInput.value || null,
+    status: snap?.status || state?.status || record?.status || null,
+    seriesKey: snap?.seriesKey || state?.seriesKey || captured?.seriesKey || record?.seriesKey || record?.detail?.seriesKey || null,
+    snap,
+    state,
+    record,
+  };
+}
+
+function manifestChapterEntries(source) {
+  const { snap, state, record } = source;
+  const detail = record?.detail || snap || {};
+  const review = state?.review || record?.review || null;
+  const payload = record?.payload || (state?.draft ? archivePayloadFromDraft(state) : null);
+  const entries = new Map();
+  const add = (number, label, url) => {
+    if (!url) return;
+    const key = `${number ?? ""}:${url}`;
+    if (entries.has(key)) return;
+    entries.set(key, {
+      number: logicalChapterNumber(number) ?? (number != null ? number : null),
+      label: label || null,
+      url: String(url),
+    });
+  };
+  for (const chapter of review?.chapters || []) {
+    add(chapter.number ?? chapter.chapter, chapter.label, chapter.customUrl || chapter.url);
+    for (const part of chapter.parts || []) {
+      add(part.number ?? part.chapter, part.label, part.customUrl || part.url);
+    }
+  }
+  for (const chapter of payload?.addedChapters || []) {
+    add(chapter.number, chapter.label, chapter.url);
+  }
+  for (const [key, url] of Object.entries(payload?.chapterUrlOverrides || {})) {
+    add(key.startsWith("added:") ? Number(key.slice(6)) : logicalChapterNumber(key), null, url);
+  }
+  for (const chapter of detail.chapters || []) {
+    add(chapter.number ?? chapter.chapter, chapter.label, chapter.url || chapter.sourceUrl);
+  }
+  return [...entries.values()].sort((a, b) => {
+    const an = Number(a.number);
+    const bn = Number(b.number);
+    if (Number.isFinite(an) && Number.isFinite(bn)) return an - bn;
+    return String(a.url).localeCompare(String(b.url));
+  });
+}
+
+function manifestSourceUrls(source, payload) {
+  const urls = [];
+  const add = (value) => {
+    const url = typeof value === "string" ? value : value?.url;
+    if (url && !urls.includes(url)) urls.push(url);
+  };
+  for (const url of archiveMetaValue(source.record, "sourceUrls") || source.snap?.sourceUrls || []) add(url);
+  add(source.url);
+  add(payload?.url);
+  add(payload?.firstChapterUrl);
+  return urls;
+}
+
+function buildManifestData(id) {
+  const source = manifestSource(id);
+  if (!source) return null;
+  const { snap, state, record } = source;
+  const detail = record?.detail || snap || {};
+  const payload = record?.payload || (state?.draft ? archivePayloadFromDraft(state) : null);
+  const generatedAt = new Date().toISOString();
+  return {
+    generatedAt,
+    id: source.id,
+    title: source.title,
+    url: source.url,
+    status: source.status,
+    seriesKey: source.seriesKey,
+    sourceUrls: manifestSourceUrls(source, payload),
+    chapters: manifestChapterEntries(source),
+    chapterUrlOverrides: payload?.chapterUrlOverrides || record?.review?.overrides || {},
+    providers: {
+      names: archiveMetaValue(record, "providers") || snap?.providers || [],
+      ids: archiveMetaValue(record, "providerIds") || snap?.providerIds || [],
+    },
+    settingsSnapshot:
+      archiveMetaValue(record, "settingsSnapshot") ||
+      snap?.settingsSnapshot ||
+      snap?.settings ||
+      record?.settings ||
+      state?.settings ||
+      null,
+    artifacts: archiveMetaValue(record, "artifacts") || snap?.artifacts || null,
+    validation: archiveMetaValue(record, "validation") || snap?.validation || null,
+    warnings: archiveMetaValue(record, "warnings") || snap?.warnings || [],
+    counts: {
+      chapters: Number(
+        archiveMetaValue(record, "chaptersInExport") ?? snap?.chaptersInExport ?? snap?.totalChapters ?? 0,
+      ) || 0,
+      pages: Number(archiveMetaValue(record, "pdfPageCount") ?? snap?.pdfPageCount ?? 0) || 0,
+      entries: Number(archiveMetaValue(record, "cbzEntryCount") ?? snap?.cbzEntryCount ?? 0) || 0,
+      images: Number(archiveMetaValue(record, "imageCount") ?? snap?.imageCount ?? 0) || 0,
+    },
+    timestamps: {
+      createdAt: record?.createdAt || snap?.createdAt || null,
+      finishedAt: record?.finishedAt || snap?.finishedAt || null,
+      generatedAt,
+    },
+  };
+}
+
+function manifestText(manifest) {
+  const lines = [
+    `Manifest for ${manifest.title}`,
+    `Generated: ${manifest.generatedAt}`,
+    `Status: ${manifest.status || "unknown"}`,
+    `Source: ${manifest.url || "none"}`,
+    `Series key: ${manifest.seriesKey || "unknown"}`,
+    "",
+    "Source URLs:",
+    ...(manifest.sourceUrls.length ? manifest.sourceUrls.map((url) => `  - ${url}`) : ["  (none)"]),
+    "",
+    "Chapters:",
+    ...(manifest.chapters.length
+      ? manifest.chapters.map((chapter) =>
+          `  - ${chapter.label || (chapter.number != null ? `Chapter ${chapter.number}` : "Chapter")}: ${chapter.url}`,
+        )
+      : ["  (none)"]),
+    "",
+    `Providers: ${manifest.providers.names.join(", ") || "none"}${manifest.providers.ids.length ? ` (${manifest.providers.ids.join(", ")})` : ""}`,
+    `Settings: ${settingsSummary(manifest.settingsSnapshot) || "default"}`,
+    `Validation: ${manifest.validation?.status || "unknown"}`,
+    `Warnings: ${manifest.warnings.length}`,
+    ...manifest.warnings.map((warning) => `  - ${warning}`),
+    `Artifacts: ${["pdf", "cbz"]
+      .map((format) => {
+        const artifact = manifest.artifacts?.[format];
+        return artifact ? `${format.toUpperCase()} ${formatBytes(artifact.sizeBytes) || "unknown size"}` : null;
+      })
+      .filter(Boolean)
+      .join(" · ") || "none"}`,
+    `Counts: ${manifest.counts.chapters} chapters · ${manifest.counts.pages} pages · ${manifest.counts.entries} entries · ${manifest.counts.images} images`,
+    `Created: ${manifest.timestamps.createdAt || "unknown"}`,
+    `Finished: ${manifest.timestamps.finishedAt || "unknown"}`,
+  ];
+  return `${lines.join("\n")}\n`;
+}
+
+function downloadManifest(link, id, format) {
+  const manifest = buildManifestData(id);
+  if (!manifest) {
+    setError("No export data is available for this manifest.");
+    return;
+  }
+  const json = format !== "txt";
+  const content = json ? `${JSON.stringify(manifest, null, 2)}\n` : manifestText(manifest);
+  const blob = new Blob([content], { type: json ? "application/json" : "text/plain" });
+  const objectUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = objectUrl;
+  const base = String(manifest.title).replace(/[\\/:*?"<>|]+/g, "_").trim() || "export";
+  anchor.download = `${base}-manifest.${json ? "json" : "txt"}`;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+  debugClient("info", `Manifest download started: ${anchor.download}`);
+  link?.blur();
+}
+
+function manifestLinkHtml(id, className) {
+  if (!id) return "";
+  return ["json", "txt"]
+    .map(
+      (format) =>
+        `<a class="${className}" href="#" data-manifest="${escapeHtml(id)}" data-manifest-format="${format}" aria-label="Download ${format.toUpperCase()} manifest" download>${format.toUpperCase()} manifest</a>`,
+    )
+    .join("");
+}
+
+function bindManifestLinks(root) {
+  if (!root) return;
+  for (const link of root.querySelectorAll("[data-manifest]")) {
+    link.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      downloadManifest(link, link.dataset.manifest, link.dataset.manifestFormat);
+    });
+    link.addEventListener("keydown", (event) => event.stopPropagation());
+  }
 }
 
 function renderDetail(snap, state, { archived = false } = {}) {
@@ -1231,6 +1662,8 @@ function renderDetail(snap, state, { archived = false } = {}) {
       if (!link) continue;
       if (downloads[format]) {
         link.href = downloads[format].url;
+        link.dataset.format = format;
+        link.dataset.partial = String(Boolean(downloads[format].partial));
         link.textContent = downloadLabel(format, downloads[format].partial);
         show(link);
       } else {
@@ -1241,6 +1674,16 @@ function renderDetail(snap, state, { archived = false } = {}) {
     hide(downloadBox);
     if (downloadLink) hide(downloadLink);
     if (downloadCbzLink) hide(downloadCbzLink);
+  }
+
+  const manifestId = snap.id || (archived ? activeArchiveId || jobs.get(activeJobId)?.archivedFrom : activeJobId);
+  if (detailManifests && manifestId) {
+    detailManifests.innerHTML = manifestLinkHtml(manifestId, "detail-manifest-link");
+    show(detailManifests);
+    bindManifestLinks(detailManifests);
+  } else if (detailManifests) {
+    detailManifests.innerHTML = "";
+    hide(detailManifests);
   }
 
   if (!archived && snap.status === "running") {
@@ -1411,14 +1854,8 @@ async function startScrape(firstChapterUrl, { auto = false } = {}) {
     show(detectedBox);
 
     pendingDiscovery = result;
-    const detectedCoverUrl = isValidHttpUrl(result.coverUrl || "") ? result.coverUrl : "";
-    reviewState = {
-      token: result.discoveryToken,
-      chapters: (result.chapters || []).map((chapter) => ({ ...chapter })),
-      overrides: {},
-      detectedCoverUrl,
-      appliedCoverUrl: null,
-    };
+    reviewState = reviewFromDiscovery(result);
+    const detectedCoverUrl = reviewState.detectedCoverUrl;
     reviewCoverUrlInput.value = detectedCoverUrl;
     setCoverApplyStatus(detectedCoverUrl ? "Detected cover applied" : "No cover found", Boolean(detectedCoverUrl));
     const seriesKey = seriesKeyFromUrl(url);
@@ -1520,9 +1957,130 @@ function hydrateSources(data) {
   };
 }
 
+function archiveMetadataFromSnapshot(snap) {
+  const meta = {};
+  if (!snap) return meta;
+  for (const field of ARCHIVE_META_FIELDS) {
+    const value = snap[field];
+    if (value === undefined || value === null) continue;
+    if (["artifacts", "validation", "settingsSnapshot"].includes(field)) {
+      const copy = cloneValue(value);
+      if (copy !== null && copy !== undefined) meta[field] = copy;
+    } else if (["warnings", "providers", "providerIds", "sourceUrls"].includes(field)) {
+      if (Array.isArray(value)) {
+        meta[field] = value.slice(0, 100).map((entry) =>
+          typeof entry === "string" ? entry : String(entry?.name || entry?.url || entry?.id || ""),
+        );
+      }
+    } else if (Number.isFinite(Number(value))) {
+      meta[field] = Number(value);
+    }
+  }
+  return meta;
+}
+
+function archiveMetadataDefaults() {
+  return {
+    artifacts: null,
+    validation: null,
+    warnings: [],
+    providers: [],
+    providerIds: [],
+    sourceUrls: [],
+    settingsSnapshot: null,
+    pdfPageCount: 0,
+    cbzEntryCount: 0,
+    imageCount: 0,
+    chaptersInExport: 0,
+  };
+}
+
+function backfillArchiveMetadata(record) {
+  if (!record) return record;
+  for (const field of ARCHIVE_META_FIELDS) {
+    if (record[field] === undefined && record.detail?.[field] !== undefined) {
+      record[field] = cloneValue(record.detail[field]);
+    }
+  }
+  return record;
+}
+
+function normalizeArchiveMetadata(record) {
+  backfillArchiveMetadata(record);
+  Object.assign(record, archiveMetadataDefaults(), record);
+  return record;
+}
+
+function archiveMetaValue(record, field) {
+  return record?.[field] ?? record?.detail?.[field];
+}
+
+function formatBytes(value) {
+  const bytes = Number(value);
+  if (!Number.isFinite(bytes) || bytes <= 0) return null;
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function settingsSummary(value) {
+  if (!value || typeof value !== "object") return "";
+  const parts = [];
+  const format = String(value.exportFormat || "").toLowerCase();
+  if (["pdf", "cbz", "both"].includes(format)) parts.push(format.toUpperCase());
+  const profile = value.globalThrottleProfile ? String(value.globalThrottleProfile) : "";
+  if (profile) parts.push(profile.charAt(0).toUpperCase() + profile.slice(1));
+  const scale = Number(value.imageResolutionScale);
+  if (Number.isFinite(scale) && scale > 0) parts.push(`${scale}×`);
+  return parts.join(" · ");
+}
+
+function archiveRowMeta(record) {
+  const parts = [];
+  const artifacts = archiveMetaValue(record, "artifacts") || {};
+  const sizes = ["pdf", "cbz"]
+    .map((format) => {
+      const size = formatBytes(artifacts[format]?.sizeBytes);
+      return size ? `${format.toUpperCase()} ${size}` : null;
+    })
+    .filter(Boolean);
+  if (sizes.length) parts.push(sizes.join(" · "));
+  const pages = Number(archiveMetaValue(record, "pdfPageCount")) || 0;
+  const entries = Number(archiveMetaValue(record, "cbzEntryCount")) || 0;
+  const images = Number(archiveMetaValue(record, "imageCount")) || 0;
+  const counts = [];
+  if (pages) counts.push(`${pages} pages`);
+  if (entries) counts.push(`${entries} entries`);
+  if (!pages && !entries && images) counts.push(`${images} images`);
+  if (counts.length) parts.push(counts.join(" · "));
+  const chapters = Number(
+    archiveMetaValue(record, "chaptersInExport") ?? record?.totalChapters ?? record?.detail?.totalChapters ?? 0,
+  ) || 0;
+  if (chapters) parts.push(`${chapters} chapters`);
+  const providers = archiveMetaValue(record, "providers") || [];
+  if (providers.length) {
+    const names = providers.slice(0, 2).map((provider) => String(provider));
+    parts.push(`${names.join(", ")}${providers.length > 2 ? ` +${providers.length - 2}` : ""}`);
+  }
+  const warnings = archiveMetaValue(record, "warnings") || [];
+  if (warnings.length) {
+    parts.push(`${warnings.length} warning${warnings.length === 1 ? "" : "s"}`);
+  }
+  const summary = settingsSummary(
+    archiveMetaValue(record, "settingsSnapshot") ||
+      archiveMetaValue(record, "settings") ||
+      record?.settings ||
+      null,
+  );
+  if (summary) parts.push(`settings: ${summary}`);
+  return parts.slice(0, 6).join(" · ");
+}
+
 function sanitizeArchiveDetail(snap) {
   if (!snap) return null;
+  const meta = archiveMetadataFromSnapshot(snap);
   return {
+    id: snap.id || null,
     title: snap.title || null,
     slug: snap.slug || null,
     kind: snap.kind || null,
@@ -1550,6 +2108,17 @@ function sanitizeArchiveDetail(snap) {
     tempCleaned: Boolean(snap.tempCleaned),
     finishedAt: snap.finishedAt || null,
     error: snap.error || null,
+    artifacts: meta.artifacts ?? null,
+    validation: meta.validation ?? null,
+    warnings: meta.warnings ?? [],
+    providers: meta.providers ?? [],
+    providerIds: meta.providerIds ?? [],
+    sourceUrls: meta.sourceUrls ?? [],
+    settingsSnapshot: meta.settingsSnapshot ?? (snap.settings ? { ...snap.settings } : null),
+    pdfPageCount: meta.pdfPageCount ?? 0,
+    cbzEntryCount: meta.cbzEntryCount ?? 0,
+    imageCount: meta.imageCount ?? 0,
+    chaptersInExport: meta.chaptersInExport ?? 0,
     chapters: (snap.chapters || []).slice(-100).map((chapter) => ({ ...chapter })),
     log: (snap.log || []).slice(-100).map((entry) =>
       typeof entry === "string" ? entry : { ...entry },
@@ -1653,19 +2222,15 @@ function upsertArchiveRecord(record) {
 
 function captureArchiveStart(jobId, payload, draft) {
   const url = payload.url || draft?.url || "";
-  upsertArchiveRecord({
+  const captured = {
     id: jobId,
     url,
     title: pendingDiscovery?.title
       ? `Job - ${pendingDiscovery.title}`
       : draft?.title || draftTitleFromUrl(url),
-    status: "queued",
     kind: pendingDiscovery?.detectedKind || "generic",
     seriesKey: payload.seriesKey || seriesKeyFromUrl(url),
     createdAt: Date.now(),
-    finishedAt: null,
-    downloadUrl: null,
-    downloads: null,
     settings: { ...DEFAULT_SETTINGS, ...settings },
     startChapter: payload.startChapter ?? settings.startChapter ?? null,
     endChapter: payload.endChapter ?? settings.endChapter ?? null,
@@ -1673,19 +2238,44 @@ function captureArchiveStart(jobId, payload, draft) {
     payload: sanitizeArchivePayload(payload),
     review: sanitizeArchiveReview(reviewState),
     sources: sanitizeArchiveSources(sourceState),
-  });
+  };
+  archiveStartMeta.set(jobId, captured);
+  const existing = archiveRecord(jobId);
+  if (existing) {
+    if (!existing.url && captured.url) existing.url = captured.url;
+    if (!existing.payload && captured.payload) existing.payload = captured.payload;
+    if (!existing.review && captured.review) existing.review = captured.review;
+    if (!existing.sources && captured.sources) existing.sources = captured.sources;
+    if (existing.startChapter == null && captured.startChapter != null) {
+      existing.startChapter = captured.startChapter;
+    }
+    if (existing.endChapter == null && captured.endChapter != null) {
+      existing.endChapter = captured.endChapter;
+    }
+    if (!existing.firstChapterUrl && captured.firstChapterUrl) {
+      existing.firstChapterUrl = captured.firstChapterUrl;
+    }
+    normalizeArchiveMetadata(existing);
+    upsertArchiveRecord(existing);
+    return;
+  }
+  const record = {
+    ...captured,
+    status: "running",
+    finishedAt: null,
+    downloadUrl: null,
+    downloads: null,
+    paused: false,
+    totalChapters: 0,
+    ...archiveMetadataDefaults(),
+  };
+  normalizeArchiveMetadata(record);
+  upsertArchiveRecord(record);
 }
 
 function updateArchiveFromSnapshot(snap) {
-  const record = archiveRecord(snap.id) || {
-    id: snap.id,
-    createdAt: snap.createdAt || Date.now(),
-    finishedAt: null,
-    url: "",
-    title: "Untitled export",
-    settings: { ...settings },
-    payload: null,
-  };
+  const record = archiveRecord(snap.id);
+  if (!record) return;
   record.title = snap.title || record.title || "Untitled export";
   record.status = snap.status || record.status;
   record.kind = snap.kind || record.kind;
@@ -1693,6 +2283,8 @@ function updateArchiveFromSnapshot(snap) {
   if (snap.settings) record.settings = normalizedSettings(snap.settings);
   record.paused = Boolean(snap.paused);
   record.detail = sanitizeArchiveDetail(snap);
+  Object.assign(record, archiveMetadataFromSnapshot(snap));
+  normalizeArchiveMetadata(record);
   record.downloadUrl = snap.downloadUrl || record.downloadUrl || null;
   record.downloads = cloneValue(snap.downloads) || record.downloads || null;
   record.totalChapters = snap.totalChapters ?? record.totalChapters;
@@ -1715,7 +2307,7 @@ function archiveDownloadValid(record, format = "pdf") {
   );
 }
 
-async function archiveJob(id, { pause = false } = {}) {
+async function archiveJob(id, { pause = false, archivedBy = "user" } = {}) {
   const state = jobs.get(id);
   if (!state || state.archived) return;
   let pausedByArchive = false;
@@ -1734,15 +2326,17 @@ async function archiveJob(id, { pause = false } = {}) {
     }
   }
   const snap = state.snap;
-  const url = state.draft ? state.url || "" : "";
-  const record = archiveRecord(id) || {
+  const captured = archiveStartMeta.get(id);
+  const existing = archiveRecord(id);
+  const url = state.draft ? state.url || "" : captured?.url || existing?.url || "";
+  const record = existing || {
     id,
-    title: snap?.title || state.title || "Untitled export",
+    title: snap?.title || captured?.title || state.title || "Untitled export",
     url,
     status: snap?.status || state.status || "draft",
-    kind: snap?.kind || null,
-    seriesKey: snap?.seriesKey || state.seriesKey || seriesKeyFromUrl(url),
-    createdAt: snap?.createdAt || state.createdAt || Date.now(),
+    kind: snap?.kind || captured?.kind || null,
+    seriesKey: snap?.seriesKey || captured?.seriesKey || state.seriesKey || seriesKeyFromUrl(url),
+    createdAt: snap?.createdAt || captured?.createdAt || state.createdAt || Date.now(),
     finishedAt: snap?.status === "complete" || snap?.status === "failed"
       ? snap.finishedAt || Date.now()
       : null,
@@ -1750,12 +2344,37 @@ async function archiveJob(id, { pause = false } = {}) {
     downloads: cloneValue(snap?.downloads),
     paused: pausedByArchive || Boolean(snap?.paused),
     detail: sanitizeArchiveDetail(snap),
+    ...archiveMetadataDefaults(),
+    ...archiveMetadataFromSnapshot(snap),
     totalChapters: snap?.totalChapters || state.chapterCount || 0,
-    settings: state.draft ? { ...state.settings } : { ...settings },
-    payload: state.draft ? archivePayloadFromDraft(state) : null,
-    review: state.draft ? sanitizeArchiveReview(state.review) : null,
-    sources: state.draft ? sanitizeArchiveSources(state.sources) : null,
+    settings: state.draft
+      ? { ...state.settings }
+      : captured?.settings
+        ? { ...captured.settings }
+        : { ...settings },
+    startChapter: captured?.startChapter ?? state.settings?.startChapter ?? null,
+    endChapter: captured?.endChapter ?? state.settings?.endChapter ?? null,
+    firstChapterUrl: captured?.firstChapterUrl || null,
+    payload: state.draft ? archivePayloadFromDraft(state) : captured?.payload || null,
+    review: state.draft ? sanitizeArchiveReview(state.review) : captured?.review || null,
+    sources: state.draft ? sanitizeArchiveSources(state.sources) : captured?.sources || null,
+    archivedBy,
   };
+  if (!record.archivedBy) record.archivedBy = archivedBy;
+  if (!record.url && url) record.url = url;
+  if (!record.payload && captured?.payload) record.payload = captured.payload;
+  if (!record.review && captured?.review) record.review = captured.review;
+  if (!record.sources && captured?.sources) record.sources = captured.sources;
+  if (record.startChapter == null && captured?.startChapter != null) {
+    record.startChapter = captured.startChapter;
+  }
+  if (record.endChapter == null && captured?.endChapter != null) {
+    record.endChapter = captured.endChapter;
+  }
+  if (!record.firstChapterUrl && captured?.firstChapterUrl) {
+    record.firstChapterUrl = captured.firstChapterUrl;
+  }
+  normalizeArchiveMetadata(record);
   if (snap) {
     record.title = snap.title || record.title;
     record.status = snap.status;
@@ -1764,6 +2383,7 @@ async function archiveJob(id, { pause = false } = {}) {
     if (snap.settings) record.settings = normalizedSettings(snap.settings);
     record.paused = pausedByArchive || Boolean(snap.paused);
     record.detail = sanitizeArchiveDetail(snap);
+    Object.assign(record, archiveMetadataFromSnapshot(snap));
     record.totalChapters = snap.totalChapters ?? record.totalChapters;
     if ((snap.status === "complete" || snap.status === "failed") && !record.finishedAt) {
       record.finishedAt = snap.finishedAt || Date.now();
@@ -1827,6 +2447,7 @@ function openArchiveDeleteModal(id) {
   if (!record) return;
   pendingArchiveDeleteId = id;
   archiveDeleteText.textContent = `Delete "${record.title || "Untitled export"}" from this browser's archive?`;
+  rememberModalFocus();
   show(archiveDeleteModal);
   archiveDeleteConfirm.focus();
 }
@@ -1834,6 +2455,241 @@ function openArchiveDeleteModal(id) {
 function closeArchiveDeleteModal() {
   pendingArchiveDeleteId = null;
   hide(archiveDeleteModal);
+  restoreModalFocus();
+}
+
+function normalizedSeriesKey(value) {
+  return String(value || "").trim().toLowerCase();
+}
+
+function chapterKeySignature(keys) {
+  const values = [];
+  for (const entry of keys || []) {
+    const value = entry && typeof entry === "object" ? entry.number ?? entry.chapter : entry;
+    if (value == null || value === "") continue;
+    const number = Number(value);
+    values.push(Number.isFinite(number) && number >= 0 ? String(number) : String(value).trim().toLowerCase());
+  }
+  return [...new Set(values)]
+    .sort((a, b) => {
+      const an = Number(a);
+      const bn = Number(b);
+      if (Number.isFinite(an) && Number.isFinite(bn)) return an - bn;
+      return a.localeCompare(b);
+    })
+    .join(",");
+}
+
+function candidateChapterKeys(candidate) {
+  if (!candidate) return [];
+  const detail = candidate.detail || candidate.snap || null;
+  if (detail?.chapters?.length) return detail.chapters.map((chapter) => chapter.number ?? chapter.chapter);
+  const review = candidate.review || null;
+  if (review?.chapters?.length) return review.chapters.map((chapter) => chapter.number ?? chapter.chapter);
+  return candidate.payload?.includeChapterKeys || [];
+}
+
+function findDuplicateMatches({ seriesKey, chapterKeys } = {}) {
+  const key = normalizedSeriesKey(seriesKey);
+  const signature = chapterKeySignature(chapterKeys);
+  if (!key || !signature) return [];
+  const matches = [];
+  for (const record of loadArchive()) {
+    const recordKey = normalizedSeriesKey(
+      record.seriesKey || record.detail?.seriesKey || seriesKeyFromUrl(record.url),
+    );
+    if (recordKey !== key) continue;
+    if (chapterKeySignature(candidateChapterKeys(record)) !== signature) continue;
+    matches.push({ id: record.id, title: record.title || "Untitled export", source: "archive" });
+  }
+  for (const [id, state] of jobs) {
+    if (state.draft || !state.snap) continue;
+    const stateKey = normalizedSeriesKey(
+      state.snap.seriesKey || state.seriesKey || seriesKeyFromUrl(state.url),
+    );
+    if (stateKey !== key) continue;
+    if (chapterKeySignature(candidateChapterKeys({ snap: state.snap, review: state.review })) !== signature) {
+      continue;
+    }
+    matches.push({
+      id,
+      title: state.snap.title || state.title || "Untitled export",
+      source: "job",
+    });
+  }
+  return matches.slice(0, 5);
+}
+
+function openDuplicateModal(payload, matches) {
+  pendingDuplicate = { payload: payload || null, matches: matches || [] };
+  const first = pendingDuplicate.matches[0];
+  const count = pendingDuplicate.matches.length;
+  duplicateText.textContent = count === 1
+    ? `An export for this series and chapter set already exists: ${first?.title || "Untitled export"}. Start another export only if you want a separate copy.`
+    : `${count} exports for this series and chapter set already exist, including ${first?.title || "Untitled export"}. Start another export only if you want a separate copy.`;
+  rememberModalFocus();
+  show(duplicateModal);
+  duplicateArchiveBtn.focus();
+}
+
+function closeDuplicateModal() {
+  pendingDuplicate = null;
+  hide(duplicateModal);
+  restoreModalFocus();
+}
+
+function parseImportList(text) {
+  const lines = String(text || "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const seen = new Set();
+  const existing = new Set();
+  for (const state of jobs.values()) {
+    if (state.url) existing.add(String(state.url).toLowerCase());
+  }
+  for (const record of loadArchive()) {
+    if (record.url) existing.add(String(record.url).toLowerCase());
+  }
+  const urls = [];
+  const issues = [];
+  for (const line of lines) {
+    if (!isValidHttpUrl(line)) {
+      issues.push(`${line} — invalid URL`);
+      continue;
+    }
+    const key = line.toLowerCase();
+    if (seen.has(key)) {
+      issues.push(`${line} — duplicate in list`);
+      continue;
+    }
+    seen.add(key);
+    if (urls.length >= IMPORT_MAX_URLS) {
+      issues.push(`${line} — skipped, limit is ${IMPORT_MAX_URLS} URLs`);
+      continue;
+    }
+    if (existing.has(key)) {
+      issues.push(`${line} — already queued or archived`);
+      continue;
+    }
+    urls.push(line);
+  }
+  return { urls, issues };
+}
+
+function renderImportIssues(issues) {
+  importIssues.innerHTML = issues.length
+    ? `<div class="import-issues-title">Skipped entries</div>${issues
+        .map((issue) => `<div class="import-issue">${escapeHtml(issue)}</div>`)
+        .join("")}`
+    : "";
+  if (issues.length) show(importIssues);
+  else hide(importIssues);
+}
+
+function openImportModal() {
+  importText.value = "";
+  importProgress.textContent = "";
+  importCancelBtn.textContent = "Cancel";
+  importStartBtn.disabled = false;
+  renderImportIssues([]);
+  rememberModalFocus();
+  show(importModal);
+  importText.focus();
+}
+
+function closeImportModal(cancel = true) {
+  if (cancel && pendingImport) pendingImport.cancelled = true;
+  hide(importModal);
+  importStartBtn.disabled = false;
+  importCancelBtn.textContent = "Cancel";
+  restoreModalFocus();
+}
+
+async function importUrlList() {
+  if (pendingImport?.running) return;
+  const parsed = parseImportList(importText.value);
+  renderImportIssues(parsed.issues);
+  if (parsed.urls.length === 0) {
+    importProgress.textContent = parsed.issues.length
+      ? `No links to import. ${parsed.issues.length} skipped.`
+      : "Paste at least one valid URL.";
+    return;
+  }
+  const task = { cancelled: false, running: true };
+  pendingImport = task;
+  importStartBtn.disabled = true;
+  importCancelBtn.textContent = "Stop";
+  const drafts = [];
+  try {
+    for (let i = 0; i < parsed.urls.length; i += 1) {
+      if (task.cancelled) break;
+      const url = parsed.urls[i];
+      importProgress.textContent = `Discovering ${i + 1} of ${parsed.urls.length}: ${hostLabel(url)}`;
+      const draft = createDraftJob({ select: false });
+      drafts.push(draft);
+      draft.url = url;
+      draft.title = draftTitleFromUrl(url);
+      draft.seriesKey = seriesKeyFromUrl(url);
+      draft.phase = "ready";
+      draft.error = null;
+      draft.updatedAt = Date.now();
+      persistDrafts();
+      renderJobsList();
+      try {
+        const body = requestBody({ url }, settings);
+        const res = await fetch("/api/discover", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        const result = await readJson(res);
+        if (!res.ok) throw new Error(result.error || `Discovery failed (HTTP ${res.status}).`);
+        const { review, sources } = discoveryStates(result);
+        if (sources) initializePartState(sources);
+        draft.discovery = cloneValue(result);
+        draft.review = cloneValue(review);
+        draft.sources = serializeSources(sources);
+        draft.coverUrl = review.detectedCoverUrl || null;
+        draft.chapterCount = review.chapters.length;
+        draft.title = `Job - ${result.title || hostLabel(url)}`;
+        draft.phase = "review";
+        rememberSeriesDiscovery({
+          key: draft.seriesKey,
+          url,
+          title: result.title || hostLabel(url),
+          chapterNumbers: result.chapterNumbers || review.chapters.map((chapter) => chapter.number),
+        });
+      } catch (err) {
+        draft.phase = "error";
+        draft.error = err.message || "Could not discover this link.";
+        debugClient("error", `Import failed for ${url}: ${draft.error}`);
+      }
+      draft.updatedAt = Date.now();
+      persistDrafts();
+      persistJobs();
+      renderJobsList();
+    }
+  } catch (err) {
+    debugClient("error", `Queue import stopped: ${err.message}`);
+    importProgress.textContent = `Import failed: ${err.message}`;
+  } finally {
+    task.running = false;
+    if (pendingImport === task) pendingImport = null;
+    importStartBtn.disabled = false;
+    importCancelBtn.textContent = "Cancel";
+  }
+  if (task.cancelled) {
+    importProgress.textContent = `Import stopped. ${drafts.length} draft${drafts.length === 1 ? "" : "s"} kept.`;
+    return;
+  }
+  const failed = drafts.filter((draft) => draft.phase === "error").length;
+  const selected = drafts.find((draft) => draft.phase === "review") || drafts[0];
+  importProgress.textContent = task.cancelled
+    ? `Import stopped. ${drafts.length} draft${drafts.length === 1 ? "" : "s"} kept.`
+    : `Imported ${drafts.length - failed} of ${drafts.length} link${drafts.length === 1 ? "" : "s"}${failed ? ` · ${failed} failed` : ""}.`;
+  closeImportModal(false);
+  if (selected) selectJob(selected.id);
 }
 
 function archiveCacheKey(record) {
@@ -1954,7 +2810,7 @@ function renderArchive() {
     for (const format of ["pdf", "cbz"]) {
       if (!archiveDownloadValid(record, format)) continue;
       actions.push(
-        `<a class="archive-row-download" href="${escapeHtml(downloads[format].url)}" data-archive-download="${escapeHtml(record.id)}" data-format="${format}" download>${downloadLabel(format, downloads[format].partial)}</a>`,
+        `<a class="archive-row-download" href="${escapeHtml(downloads[format].url)}" data-archive-download="${escapeHtml(record.id)}" data-format="${format}" data-partial="${downloads[format].partial ? "true" : "false"}" download>${downloadLabel(format, downloads[format].partial)}</a>`,
       );
     }
     if (!archiveDownloadValid(record) && record.url) {
@@ -1981,11 +2837,16 @@ function renderArchive() {
         actions.push('<span class="archive-row-hint">Up to date</span>');
       }
     }
+    actions.push(manifestLinkHtml(record.id, "archive-row-manifest"));
     actions.push(
       `<button type="button" class="archive-row-delete" data-archive-delete="${escapeHtml(record.id)}" aria-label="Delete archived job" title="Delete archived job">×</button>`,
     );
-    rows.push(`<div class="archive-row ${activeArchiveId === record.id ? "selected" : ""}" data-id="${escapeHtml(record.id)}" role="button" tabindex="0">
+    const selected = activeArchiveId === record.id;
+    const metaText = archiveRowMeta(record);
+    const label = `${record.title || "Untitled export"}, ${statusText}${metaText ? `, ${metaText}` : ""}${selected ? ", selected" : ""}`;
+    rows.push(`<div class="archive-row${selected ? " selected" : ""}" data-id="${escapeHtml(record.id)}" role="button" tabindex="0" aria-pressed="${selected}" aria-label="${escapeHtml(label)}">
       <span class="archive-row-title" title="${escapeHtml(record.title)}">${escapeHtml(record.title)}</span>
+      ${metaText ? `<span class="archive-row-meta" title="${escapeHtml(metaText)}">${escapeHtml(metaText)}</span>` : ""}
       <span class="archive-row-status ${statusClass}">${escapeHtml(statusText)}</span>
       <span class="archive-row-actions">${actions.join("")}</span>
     </div>`);
@@ -2000,7 +2861,11 @@ function renderArchive() {
     });
   }
   for (const link of archiveListBox.querySelectorAll("[data-archive-download]")) {
-    link.addEventListener("click", (event) => event.stopPropagation());
+    link.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      downloadFile(link, link.dataset.archiveDownload);
+    });
     link.addEventListener("keydown", (event) => event.stopPropagation());
   }
   for (const button of archiveListBox.querySelectorAll("[data-archive-rerun]")) {
@@ -2039,6 +2904,7 @@ function renderArchive() {
     });
     button.addEventListener("keydown", (event) => event.stopPropagation());
   }
+  bindManifestLinks(archiveListBox);
 }
 
 function rerunArchivedJob(id) {
@@ -2336,6 +3202,7 @@ function jobState(id) {
 }
 
 function removeJob(id) {
+  archiveStartMeta.delete(id);
   const wasActive = activeJobId === id;
   jobs.delete(id);
   if (wasActive) {
@@ -2429,6 +3296,7 @@ function renderJobsList() {
       showBar = status === "running";
       const jobDownloads = detailDownloads(snap);
       actions.push(downloadActionHtml(jobDownloads, "download", id, "job-row-download"));
+      actions.push(manifestLinkHtml(id, "job-row-manifest"));
       if (status === "running") {
         actions.push(`<button type="button" class="job-row-pause" data-pause="${escapeHtml(id)}">${snap?.userPaused ? "Resume" : "Pause"}</button>`);
       }
@@ -2438,7 +3306,9 @@ function renderJobsList() {
     }
 
     actions.push(`<button type="button" class="job-row-archive" data-archive="${escapeHtml(id)}" aria-label="Archive job" title="Archive job">×</button>`);
-    rows.push(`<div class="job-row${id === activeJobId ? " selected" : ""}" data-id="${escapeHtml(id)}" role="button" tabindex="0">
+    const selected = id === activeJobId;
+    const rowLabel = `${title}, ${statusText}${meta ? `, ${meta}` : ""}${selected ? ", selected" : ""}`;
+    rows.push(`<div class="job-row${selected ? " selected" : ""}" data-id="${escapeHtml(id)}" role="button" tabindex="0" aria-pressed="${selected}" aria-label="${escapeHtml(rowLabel)}">
       <div class="job-row-top">
         <span class="job-row-title" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
         <span class="job-row-status ${statusClass}">${escapeHtml(statusText)}</span>
@@ -2475,8 +3345,17 @@ function renderJobsList() {
   }
   for (const link of jobsListBox.querySelectorAll("[data-download]")) {
     link.addEventListener("click", (event) => {
+      event.preventDefault();
       event.stopPropagation();
-      archiveJob(link.dataset.download);
+      downloadFile(link, link.dataset.download, {
+        onComplete: async (receipt) => {
+          try {
+            await archiveJob(link.dataset.download, { archivedBy: "download" });
+          } finally {
+            showDownloadReceipt(receipt);
+          }
+        },
+      });
     });
   }
   for (const button of jobsListBox.querySelectorAll("[data-archive]")) {
@@ -2485,6 +3364,7 @@ function renderJobsList() {
       await archiveJob(button.dataset.archive, { pause: true });
     });
   }
+  bindManifestLinks(jobsListBox);
   renderArchive();
 }
 
@@ -2637,7 +3517,8 @@ async function toggleJobPause() {
   }
 }
 
-async function startJob(payload) {
+async function startJob(payload, options = {}) {
+  if (options.allowDuplicate) debugClient("info", "Starting export despite a matching archive or job.");
   const draftId = activeDraft()?.id || null;
   const draftState = draftId ? jobs.get(draftId) : null;
   startBtn.disabled = true;
@@ -2734,8 +3615,32 @@ connectDebugEvents();
 renderArchive();
 restoreJobs();
 
-function renderSources(data) {
-  sourceState = {
+function reliabilityHint(reliability) {
+  if (!reliability) return "";
+  return [
+    ["ok", reliability.successes],
+    ["failed", reliability.failures],
+    ["skipped", reliability.skipped],
+  ]
+    .filter(([, value]) => Number(value) > 0)
+    .map(([label, value]) => `${Number(value)} ${label}`)
+    .join(" · ");
+}
+
+function reviewFromDiscovery(result) {
+  const detectedCoverUrl = isValidHttpUrl(result.coverUrl || "") ? result.coverUrl : "";
+  return {
+    token: result.discoveryToken,
+    chapters: (result.chapters || []).map((chapter) => ({ ...chapter })),
+    overrides: {},
+    detectedCoverUrl,
+    appliedCoverUrl: null,
+  };
+}
+
+function sourcesFromDiscovery(data) {
+  if (!(data.providers || []).length) return null;
+  return {
     token: data.discoveryToken,
     order: [...(data.defaults?.sourceOrder || [])],
     enabled: new Set(data.defaults?.enabledSourceIds || []),
@@ -2744,6 +3649,15 @@ function renderSources(data) {
     chapters: data.chapters || [],
     defaults: data.defaults || {},
   };
+}
+
+function discoveryStates(result) {
+  return { review: reviewFromDiscovery(result), sources: sourcesFromDiscovery(result) };
+}
+
+function renderSources(data) {
+  sourceState = sourcesFromDiscovery(data);
+  if (!sourceState) return;
   initializePartState(sourceState);
   sourcesTitle.textContent = data.title || "this series";
   sourcesSummary.textContent = `${sourceState.chapters.length} chapters · ${data.providers.length} providers`;
@@ -2757,12 +3671,13 @@ function renderSourceList() {
   for (let i = 0; i < order.length; i++) {
     const provider = sourceState.providers.get(order[i]);
     if (!provider) continue;
+    const hint = reliabilityHint(provider.reliability);
     html += `<div class="source-row">
       <label>
         <input type="checkbox" data-source="${escapeHtml(provider.id)}" ${sourceState.enabled.has(provider.id) ? "checked" : ""} />
         <span>
           <span class="source-name">${escapeHtml(provider.name)}</span>
-          <span class="source-meta">${provider.chapterCount} chapters · score ${provider.score}</span>
+          <span class="source-meta">${provider.chapterCount} chapters · score ${provider.score}${hint ? ` · ${hint}` : ""}</span>
         </span>
       </label>
       <div class="source-moves">
@@ -2803,27 +3718,31 @@ function orderedProviderIds() {
 
 function defaultProviderFor(group) {
   const ids = orderedProviderIds();
+  const groupOptions = Array.isArray(group.options) ? group.options : [];
   for (const id of ids) {
-    if (sourceState.enabled.has(id) && group.options.some((option) => option.providerId === id)) {
+    if (sourceState.enabled.has(id) && groupOptions.some((option) => option.providerId === id)) {
       return id;
     }
   }
-  return group.options.find((option) => ids.includes(option.providerId))?.providerId || group.options[0]?.providerId || "";
+  return groupOptions.find((option) => ids.includes(option.providerId))?.providerId || groupOptions[0]?.providerId || "";
 }
 
 function renderSourceSelect(group, prefix = "", disabled = false) {
   const ids = orderedProviderIds();
   const key = group.key || String(group.number);
   const selected = sourceState.overrides[key] ?? defaultProviderFor(group);
+  const groupOptions = Array.isArray(group.options) ? group.options : [];
   const options = ids
-    .map((id) => group.options.find((option) => option.providerId === id))
+    .map((id) => groupOptions.find((option) => option.providerId === id))
     .filter(Boolean)
-    .concat(group.options.filter((option) => !ids.includes(option.providerId)));
+    .concat(groupOptions.filter((option) => !ids.includes(option.providerId)));
   const optionHtml = options
     .map((option) => {
-      const name = option.providerName || sourceState.providers.get(option.providerId)?.name || option.providerId;
+      const provider = sourceState.providers.get(option.providerId);
+      const name = option.providerName || provider?.name || option.providerId;
       const suffix = sourceState.enabled.has(option.providerId) ? "" : " (disabled)";
-      return `<option value="${escapeHtml(option.providerId)}" ${option.providerId === selected ? "selected" : ""}>${escapeHtml(name + suffix)}</option>`;
+      const hint = reliabilityHint(provider?.reliability);
+      return `<option value="${escapeHtml(option.providerId)}" title="${escapeHtml(`${name}${hint ? ` · ${hint}` : ""}`)}" ${option.providerId === selected ? "selected" : ""}>${escapeHtml(name + suffix)}</option>`;
     })
     .join("");
   return `<div class="chapter-source-row${disabled ? " disabled" : ""}">
@@ -3033,12 +3952,14 @@ function openRetryModal() {
       return `<label class="retry-row"><input type="checkbox" value="${escapeHtml(number)}" checked /><span>${escapeHtml(/^(chapter|prologue)\b/i.test(String(label)) ? label : `Chapter ${label}`)}<small>${escapeHtml(reason)}</small></span></label>`;
     })
     .join("");
+  rememberModalFocus();
   show(retryModal);
   retrySelectedBtn.focus();
 }
 
 function closeRetryModal() {
   hide(retryModal);
+  restoreModalFocus();
 }
 
 async function retryJob(chapterKeys = null, rebuild = false) {
@@ -3212,9 +4133,61 @@ sourcesStart.addEventListener("click", () => {
     openSettings();
     return;
   }
+  const intentional = Boolean(archiveRerun || payload.includeChapterKeys?.length);
+  if (!intentional) {
+    const chapterKeys = [
+      ...(reviewState.chapters || []).map((chapter) => chapter.number ?? chapter.chapter),
+      ...(payload.addedChapters || []).map((chapter) => chapter.number),
+      ...Object.keys(payload.chapterUrlOverrides || {}).map((key) =>
+        key.startsWith("added:") ? Number(key.slice(6)) : Number(key),
+      ),
+    ];
+    const matches = findDuplicateMatches({
+      seriesKey: payload.seriesKey || seriesKeyFromUrl(payload.url),
+      chapterKeys,
+    });
+    if (matches.length) {
+      openDuplicateModal(payload, matches);
+      return;
+    }
+  }
   hide(sourcesPanel);
   startJob(payload);
 });
+
+duplicateCancelBtn.addEventListener("click", () => closeDuplicateModal());
+duplicateArchiveBtn.addEventListener("click", () => {
+  const match = pendingDuplicate?.matches?.[0];
+  closeDuplicateModal();
+  if (!match) return;
+  if (match.source === "job" && !archiveRecord(match.id) && jobs.has(match.id)) {
+    selectJob(match.id);
+    return;
+  }
+  if (archiveListBox.classList.contains("hidden")) {
+    show(archiveListBox);
+    archiveToggle?.setAttribute("aria-expanded", "true");
+  }
+  openArchivedJob(match.id);
+  const row = [...archiveListBox.querySelectorAll(".archive-row")].find(
+    (entry) => entry.dataset.id === match.id,
+  );
+  if (row) {
+    row.scrollIntoView({ block: "nearest" });
+    row.focus();
+  }
+});
+duplicateContinueBtn.addEventListener("click", () => {
+  const payload = pendingDuplicate?.payload;
+  closeDuplicateModal();
+  if (!payload) return;
+  hide(sourcesPanel);
+  startJob(payload, { allowDuplicate: true });
+});
+
+jobsImportBtn?.addEventListener("click", () => openImportModal());
+importCancelBtn.addEventListener("click", () => closeImportModal());
+importStartBtn.addEventListener("click", () => importUrlList());
 
 retryBtn.addEventListener("click", () => openRetryModal());
 retryCancelBtn.addEventListener("click", () => closeRetryModal());
@@ -3247,8 +4220,10 @@ detailGapsBtn.addEventListener("click", () => {
   });
 });
 for (const link of [downloadLink, downloadCbzLink]) {
-  link?.addEventListener("click", () => {
-    if (activeJobId && !jobs.get(activeJobId)?.draft) archiveJob(activeJobId);
+  link?.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    downloadFromDetailLink(link);
   });
 }
 debugClearBtn.addEventListener("click", () => {

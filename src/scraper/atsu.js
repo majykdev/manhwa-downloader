@@ -333,6 +333,7 @@ function buildJobSpec(discovery, options = {}) {
         partNumbers,
         combined: true,
         provider: unit.parts.map((part) => part.providerName).filter(Boolean).join(", "),
+        providerIds: unit.parts.map((part) => part.providerId).filter(Boolean),
       });
       chapterUrls.push(unit.parts[0]?.url || null);
       if (unit.parts.length > 1) chapterParts[chapterUrls.length - 1] = unit.parts.map((part) => part.url);
@@ -342,6 +343,7 @@ function buildJobSpec(discovery, options = {}) {
         number: unit.number,
         provider: unit.providerName,
         providerId: unit.providerId,
+        providerIds: unit.providerId ? [unit.providerId] : [],
         chapterId: unit.chapterId,
         title: unit.title,
         url: unit.url,

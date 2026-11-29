@@ -10,6 +10,9 @@ const generic = require("../scraper/generic");
 const { parseInputUrl } = require("../scraper/parse");
 const { PdfBuilder } = require("../pdf/builder");
 const { CbzBuilder, chapterFolder } = require("../cbz/builder");
+const { selectedFormats } = require("./formats");
+const { providerReliability } = require("./providerReliability");
+const { removeTempArtifact } = require("./artifactValidation");
 const {
   SpeedController,
   DynamicLimiter,
@@ -26,6 +29,44 @@ const { mapLimit, sanitizeFilename, chapterDisplayLabel } = require("../util");
 const BASE_TMP = path.join(config.DATA_DIR, "jobs");
 fs.mkdirSync(BASE_TMP, { recursive: true });
 
+function chapterProviderIds(job, key) {
+  const meta = (job.chapterMeta || {})[key] || {};
+  const state = (job.chapters || {})[key] || {};
+  const ids = meta.providerIds || state.providerIds || [];
+  if (Array.isArray(ids)) return ids.filter(Boolean).map(String);
+  const single = meta.providerId || state.providerId;
+  return single ? [String(single)] : [];
+}
+
+function recordReliability(job, key, status, reason) {
+  providerReliability.recordOutcome({
+    jobId: job.id,
+    chapterKey: key,
+    providerIds: chapterProviderIds(job, key),
+    status,
+    reason,
+  });
+}
+
+function collectWarnings(job) {
+  const warnings = [];
+  for (const [key, data] of Object.entries(job.chapters || {})) {
+    if (data.reason) {
+      warnings.push(`${chapterDisplayLabel(data.label ?? key)}: ${data.reason}`);
+    }
+  }
+  return [...new Set(warnings)].slice(0, 20);
+}
+
+function cleanupTempArtifacts(job) {
+  if (!job.tmpDir || !fs.existsSync(job.tmpDir)) return;
+  for (const name of fs.readdirSync(job.tmpDir)) {
+    if (name.endsWith(".tmp")) {
+      removeTempArtifact(path.join(job.tmpDir, name));
+    }
+  }
+}
+
 async function runJob(store, job, { retry = false, retryKeys = null, continueJob = false } = {}) {
   job.status = "running";
   job.error = null;
@@ -35,6 +76,10 @@ async function runJob(store, job, { retry = false, retryKeys = null, continueJob
   const formats = selectedFormats(job);
   let pdfPath = null;
   let cbzPath = null;
+  job.artifacts = { pdf: null, cbz: null };
+  job.validation = { status: "not-built", reasons: [], checkedAt: null };
+  job.warnings = collectWarnings(job);
+  job.settingsSnapshot = { ...(job.settings || {}) };
   const speed = new SpeedController(job.settings || {});
   job.speed = speed.snapshot();
   const limiter = new DynamicLimiter(speed.concurrency());
@@ -82,6 +127,8 @@ async function runJob(store, job, { retry = false, retryKeys = null, continueJob
             detail: meta.detail || null,
             parts: meta.parts || null,
             provider: meta.provider || null,
+            providerId: meta.providerId || null,
+            providerIds: chapterProviderIds(job, key),
           });
         }
         store.pushLog(job, `Found ${job.totalChapters} chapters.`);
@@ -119,8 +166,6 @@ async function runJob(store, job, { retry = false, retryKeys = null, continueJob
     const baseName = sanitizeFilename(job.title || job.slug || "comic");
     pdfPath = formats.includes("pdf") ? path.join(dir, `${baseName}.pdf`) : null;
     cbzPath = formats.includes("cbz") ? path.join(dir, `${baseName}.cbz`) : null;
-    job.pdfPath = pdfPath;
-    job.cbzPath = cbzPath;
 
     await prepareCover(store, job, dir, handleFailure);
     await store.waitForResume(job);
@@ -153,14 +198,77 @@ async function runJob(store, job, { retry = false, retryKeys = null, continueJob
 
     store.setPhase(job, "assembling");
     await store.waitForResume(job);
-    if (cbzPath) await buildCbz(store, job, cbzPath);
-    if (pdfPath) await buildPdf(store, job, pdfPath);
+    const artifacts = { pdf: null, cbz: null };
+    let pdfResult = null;
+    let cbzResult = null;
+    try {
+      if (cbzPath) {
+        cbzResult = await buildCbz(store, job, cbzPath);
+        artifacts.cbz = {
+          path: cbzPath,
+          sizeBytes: cbzResult.sizeBytes,
+          entryCount: cbzResult.entryCount,
+          builtAt: cbzResult.builtAt,
+          validatedAt: cbzResult.checkedAt,
+          status: "valid",
+        };
+      }
+      if (pdfPath) {
+        pdfResult = await buildPdf(store, job, pdfPath);
+        artifacts.pdf = {
+          path: pdfPath,
+          sizeBytes: pdfResult.sizeBytes,
+          pageCount: pdfResult.pageCount,
+          builtAt: pdfResult.builtAt,
+          validatedAt: pdfResult.checkedAt,
+          status: "valid",
+        };
+      }
+      job.artifacts = artifacts;
+      job.validation = {
+        status: "valid",
+        reasons: [],
+        checkedAt: Date.now(),
+        formats: formats.reduce((acc, format) => {
+          acc[format] = "valid";
+          return acc;
+        }, {}),
+      };
+    } catch (err) {
+      job.artifacts = artifacts;
+      job.validation = {
+        status: "invalid",
+        reasons: [err.message],
+        checkedAt: Date.now(),
+        formats: formats.reduce((acc, format) => {
+          acc[format] = artifacts[format] ? "valid" : "invalid";
+          return acc;
+        }, {}),
+      };
+      throw err;
+    }
+
+    job.pdfPath = artifacts.pdf?.path || null;
+    job.cbzPath = artifacts.cbz?.path || null;
+    job.warnings = collectWarnings(job);
     const built = [];
     if (pdfPath) built.push("PDF");
     if (cbzPath) built.push("CBZ");
     recount(job);
     store.setPhase(job, "done");
-    store.finish(job, "complete", { pdfPath, cbzPath, resumable: false });
+    store.finish(job, "complete", {
+      pdfPath: job.pdfPath,
+      cbzPath: job.cbzPath,
+      resumable: false,
+      artifacts,
+      validation: job.validation,
+      warnings: job.warnings,
+      settingsSnapshot: { ...(job.settingsSnapshot || job.settings || {}) },
+      pdfPageCount: pdfResult?.pageCount || 0,
+      cbzEntryCount: cbzResult?.entryCount || 0,
+      imageCount: pdfResult?.pages || cbzResult?.pages || 0,
+      chaptersInExport: Object.values(job.chapters || {}).filter((data) => data.status === "done").length,
+    });
     const builtNote =
       built.length === 1 && built[0] === "PDF" ? "" : ` (${built.join(" + ")})`;
     store.pushLog(
@@ -174,10 +282,24 @@ async function runJob(store, job, { retry = false, retryKeys = null, continueJob
       job.totalChapters,
     );
   } catch (err) {
+    const invalidOutput = job.validation?.status === "invalid";
+    cleanupTempArtifacts(job);
     debugLog("error", `Job ${job.id} fatal: ${err.stack || err.message}`);
-    store.pushLog(job, `Fatal: ${err.message} — resume is available.`);
+    store.pushLog(
+      job,
+      invalidOutput
+        ? `Export validation failed: ${err.message}`
+        : `Fatal: ${err.message} — resume is available.`,
+    );
     store.setPhase(job, "failed");
-    store.finish(job, "failed", { error: err.message, resumable: true });
+    store.finish(job, "failed", {
+      error: err.message,
+      resumable: !invalidOutput,
+      artifacts: job.artifacts || { pdf: null, cbz: null },
+      validation: job.validation || { status: "not-built", reasons: [], checkedAt: null },
+      warnings: collectWarnings(job),
+      settingsSnapshot: { ...(job.settingsSnapshot || job.settings || {}) },
+    });
   } finally {
     globalThrottle.clearJobDelay(job.id);
   }
@@ -198,19 +320,24 @@ async function processChapter(store, job, key, speed, handleFailure) {
     const reason = `load failed (${err.status || err.code || "error"})`;
     store.pushLog(job, `${label}: failed to load (${err.status || err.code || "error"}) — skipped.`);
     store.setChapter(job, key, { status: "skipped", reason });
+    recordReliability(job, key, "skipped", reason);
     job.skipped += 1;
     return;
   }
 
   if (chap.notFound) {
+    const reason = "not found";
     store.pushLog(job, `${label}: not found — skipped.`);
-    store.setChapter(job, key, { status: "skipped", reason: "not found" });
+    store.setChapter(job, key, { status: "skipped", reason });
+    recordReliability(job, key, "skipped", reason);
     job.skipped += 1;
     return;
   }
   if (chap.locked) {
+    const reason = "locked/premium";
     store.pushLog(job, `${label}: locked/premium — skipped.`);
-    store.setChapter(job, key, { status: "skipped", reason: "locked/premium" });
+    store.setChapter(job, key, { status: "skipped", reason });
+    recordReliability(job, key, "skipped", reason);
     job.locked += 1;
     job.skipped += 1;
     return;
@@ -218,14 +345,18 @@ async function processChapter(store, job, key, speed, handleFailure) {
   if (chap.blocked) {
     const firstPenalty = globalThrottle.reportRateLimit();
     if (firstPenalty) store.pushLog(job, "Shared throttle slowed all jobs after a captcha block.");
+    const reason = "blocked by captcha";
     store.pushLog(job, `${label}: blocked by captcha — skipped.`);
-    store.setChapter(job, key, { status: "skipped", reason: "blocked by captcha" });
+    store.setChapter(job, key, { status: "skipped", reason });
+    recordReliability(job, key, "skipped", reason);
     job.skipped += 1;
     return;
   }
   if (chap.images.length === 0) {
+    const reason = "no pages found";
     store.pushLog(job, `${label}: no pages found — skipped.`);
-    store.setChapter(job, key, { status: "skipped", reason: "no pages found" });
+    store.setChapter(job, key, { status: "skipped", reason });
+    recordReliability(job, key, "skipped", reason);
     job.skipped += 1;
     return;
   }
@@ -236,6 +367,7 @@ async function processChapter(store, job, key, speed, handleFailure) {
     const prepared = await downloadImages(store, job, key, images, label);
     await saveChapter(job.tmpDir, key, prepared, job.settings);
     store.setChapter(job, key, { status: "done", pagesDone: prepared.length });
+    recordReliability(job, key, "done", null);
     job.pages += prepared.length;
     store.pushLog(job, `${label}: ${prepared.length} pages`);
     debugChapterDownloaded(job.id, label, prepared.length, data.provider);
@@ -246,6 +378,7 @@ async function processChapter(store, job, key, speed, handleFailure) {
     const reason = `image download failed (${err.status || err.code || "error"})`;
     store.pushLog(job, `${label}: ${reason} — chapter skipped.`);
     store.setChapter(job, key, { status: "skipped", reason });
+    recordReliability(job, key, "skipped", reason);
     job.skipped += 1;
   }
 }
@@ -318,14 +451,14 @@ async function buildPdf(store, job, pdfPath, { partial = false, doneOnly = false
     coverPages = 1;
   }
 
-  await builder.finish();
+  const result = await builder.finish({ expectedPages: imagePages + coverPages });
 
   const totalPages = imagePages + coverPages;
   if (!partial) {
     job.currentPage = totalPages;
     job.pages = totalPages;
   }
-  return { pages: totalPages, contents };
+  return { pages: totalPages, contents, ...result };
 }
 
 async function buildCbz(store, job, cbzPath, { partial = false, doneOnly = false } = {}) {
@@ -374,14 +507,14 @@ async function buildCbz(store, job, cbzPath, { partial = false, doneOnly = false
     await addChapter(key, chapterFolder(key, data.number));
   }
 
-  await builder.finish();
+  const result = await builder.finish({ expectedEntries: builder.entries.length });
 
   const totalPages = builder.entries.length;
   if (!partial) {
     job.currentPage = totalPages;
     job.pages = totalPages;
   }
-  return { pages: totalPages, chapters };
+  return { pages: totalPages, chapters, ...result };
 }
 
 function fetchChapterByUrl(url) {
@@ -649,15 +782,6 @@ function isPrologue(job, key) {
 
 function regularChapterKeys(job) {
   return chapterKeys(job).filter((key) => !isPrologue(job, key));
-}
-
-function selectedFormats(job) {
-  const value = job.settings?.exportFormat;
-  const format = typeof value === "string" ? value.trim().toLowerCase() : "pdf";
-  const normalized = ["pdf", "cbz", "both"].includes(format) ? format : "pdf";
-  if (normalized === "both") return ["pdf", "cbz"];
-  if (normalized === "cbz" || (!job.pdfPath && job.cbzPath)) return ["cbz"];
-  return ["pdf"];
 }
 
 function recount(job) {

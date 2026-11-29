@@ -4,6 +4,12 @@ const fs = require("fs");
 const PDFDocument = require("pdfkit");
 const sharp = require("sharp");
 const config = require("../config");
+const {
+  tempArtifactPath,
+  removeTempArtifact,
+  commitArtifact,
+  validateArtifact,
+} = require("../jobs/artifactValidation");
 
 const TOC_PAGE_H = 844;
 const TOC_MARGIN_X = 24;
@@ -54,7 +60,8 @@ class PdfBuilder {
     this.pageCount = 0;
     this.titlePageCount = 0;
     this.outputPath = outputPath;
-    this.stream = fs.createWriteStream(outputPath);
+    this.tempOutputPath = tempArtifactPath(outputPath);
+    this.stream = fs.createWriteStream(this.tempOutputPath);
     this.doc = new PDFDocument({
       autoFirstPage: false,
       margin: 0,
@@ -269,12 +276,33 @@ class PdfBuilder {
     this.titlePageCount = pageTotal;
   }
 
-  finish() {
-    this.doc.end();
-    return new Promise((resolve, reject) => {
-      this.stream.on("finish", resolve);
-      this.stream.on("error", reject);
+  async finish({ expectedPages = 0 } = {}) {
+    try {
+      await new Promise((resolve, reject) => {
+        this.stream.once("finish", resolve);
+        this.stream.once("error", reject);
+        this.doc.end();
+      });
+    } catch (err) {
+      removeTempArtifact(this.tempOutputPath);
+      throw err;
+    }
+
+    const validation = await validateArtifact(this.tempOutputPath, "pdf", {
+      pages: expectedPages || this.pageCount,
     });
+    if (!validation.ok) {
+      removeTempArtifact(this.tempOutputPath);
+      throw new Error(`PDF validation failed: ${validation.reasons.join(" ")}`);
+    }
+    commitArtifact(this.tempOutputPath, this.outputPath);
+    return {
+      ...validation,
+      pageCount: validation.pageCount,
+      builderPageCount: this.pageCount,
+      titlePageCount: this.titlePageCount,
+      builtAt: Date.now(),
+    };
   }
 }
 

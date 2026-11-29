@@ -10,6 +10,12 @@ const { once } = require("node:events");
 
 const { createApiRouter } = require("../src/routes/api");
 const { JobStore } = require("../src/jobs/store");
+const { CbzBuilder } = require("../src/cbz/builder");
+const { getDebugLog } = require("../src/debug");
+
+function validPdfBytes() {
+  return "%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n";
+}
 
 async function withServer(store, fn) {
   const app = express();
@@ -61,20 +67,25 @@ test("downloading the final PDF cleans temp images but keeps the PDF", async (t)
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "asura-download-test-"));
   const pdfPath = path.join(dir, "book.pdf");
   const imagePath = path.join(dir, "001.img");
-  fs.writeFileSync(pdfPath, "pdf");
+  const pdfBytes = validPdfBytes();
+  fs.writeFileSync(pdfPath, pdfBytes);
   fs.writeFileSync(imagePath, "image");
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const job = store.create({ status: "complete", title: "Test", tmpDir: dir, pdfPath });
+  const before = getDebugLog().filter((entry) => entry.message.includes(job.id)).length;
 
   await withServer(store, async (base) => {
     const res = await fetch(`${base}/api/jobs/${job.id}/download`);
     assert.strictEqual(res.status, 200);
-    assert.strictEqual(await res.text(), "pdf");
+    assert.strictEqual(await res.text(), pdfBytes);
     await new Promise((resolve) => setTimeout(resolve, 50));
   });
 
   assert.strictEqual(fs.existsSync(pdfPath), true);
   assert.strictEqual(fs.existsSync(imagePath), false);
+  const after = getDebugLog().filter((entry) => entry.message.includes(job.id));
+  assert.strictEqual(after.length, before + 1);
+  assert.match(after[after.length - 1].message, /PDF downloaded by user/);
 });
 
 test("downloading the CBZ cleans temp images but keeps PDF and CBZ", async (t) => {
@@ -84,22 +95,94 @@ test("downloading the CBZ cleans temp images but keeps PDF and CBZ", async (t) =
   const pdfPath = path.join(dir, "book.pdf");
   const cbzPath = path.join(dir, "book.cbz");
   const imagePath = path.join(dir, "001.img");
-  fs.writeFileSync(pdfPath, "pdf");
-  fs.writeFileSync(cbzPath, "cbz");
+  fs.writeFileSync(pdfPath, validPdfBytes());
+  const cbzBuilder = new CbzBuilder(cbzPath);
+  await cbzBuilder.addBuffer("001.jpg", Buffer.from("cbz"));
+  await cbzBuilder.finish();
   fs.writeFileSync(imagePath, "image");
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const job = store.create({ status: "complete", title: "Test", tmpDir: dir, pdfPath, cbzPath });
+  const before = getDebugLog().filter((entry) => entry.message.includes(job.id)).length;
 
   await withServer(store, async (base) => {
     const res = await fetch(`${base}/api/jobs/${job.id}/download?format=cbz`);
     assert.strictEqual(res.status, 200);
-    assert.strictEqual(await res.text(), "cbz");
+    const bytes = Buffer.from(await res.arrayBuffer());
+    assert.strictEqual(bytes.subarray(0, 2).toString(), "PK");
     await new Promise((resolve) => setTimeout(resolve, 50));
   });
 
   assert.strictEqual(fs.existsSync(pdfPath), true);
   assert.strictEqual(fs.existsSync(cbzPath), true);
   assert.strictEqual(fs.existsSync(imagePath), false);
+  const after = getDebugLog().filter((entry) => entry.message.includes(job.id));
+  assert.strictEqual(after.length, before + 1);
+  assert.match(after[after.length - 1].message, /CBZ downloaded by user/);
+});
+
+test("invalid final artifacts are rejected before download", async (t) => {
+  const store = new JobStore({ persist: false, restore: false });
+  t.after(() => clearInterval(store._ticker));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "asura-invalid-download-test-"));
+  const pdfPath = path.join(dir, "book.pdf");
+  fs.writeFileSync(pdfPath, "not a pdf");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const job = store.create({ status: "complete", title: "Test", tmpDir: dir, pdfPath });
+
+  await withServer(store, async (base) => {
+    const res = await fetch(`${base}/api/jobs/${job.id}/download`);
+    assert.strictEqual(res.status, 409);
+    const body = await res.json();
+    assert.strictEqual(body.code, "ARTIFACT_INVALID");
+    assert.match(body.error, /PDF export failed validation/);
+  });
+});
+
+test("missing final artifacts return ARTIFACT_MISSING without building a partial export", async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "asura-missing-download-"));
+  const store = new JobStore({ persist: false, restore: false, dataDir });
+  t.after(() => clearInterval(store._ticker));
+  const dir = path.join(dataDir, "jobs", "missing-abc");
+  fs.mkdirSync(dir, { recursive: true });
+  const pdfPath = path.join(dir, "book.pdf");
+  const imagePath = path.join(dir, "001.img");
+  fs.writeFileSync(imagePath, "image");
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const job = store.create({
+    status: "complete",
+    title: "Test",
+    tmpDir: dir,
+    pdfPath,
+    validation: { status: "valid", reasons: [] },
+  });
+
+  await withServer(store, async (base) => {
+    const res = await fetch(`${base}/api/jobs/${job.id}/download`);
+    assert.strictEqual(res.status, 409);
+    const body = await res.json();
+    assert.strictEqual(body.code, "ARTIFACT_MISSING");
+    assert.match(body.error, /PDF export is missing/);
+  });
+
+  assert.deepStrictEqual(fs.readdirSync(dir), ["001.img"]);
+  assert.strictEqual(job.activeDownloads, 0);
+});
+
+test("partial downloads reject formats not selected for the job", async (t) => {
+  const store = new JobStore({ persist: false, restore: false });
+  t.after(() => clearInterval(store._ticker));
+  const job = store.create({
+    status: "running",
+    tmpDir: "/tmp/unused",
+    settings: { exportFormat: "pdf" },
+    chapters: { 1: { status: "done" } },
+  });
+
+  await withServer(store, async (base) => {
+    const res = await fetch(`${base}/api/jobs/${job.id}/download?format=cbz`);
+    assert.strictEqual(res.status, 409);
+    assert.match((await res.json()).error, /CBZ export is not selected/);
+  });
 });
 
 test("continue rejects jobs without saved progress or remaining chapters", async (t) => {

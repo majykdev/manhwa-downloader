@@ -6,6 +6,7 @@ const path = require("path");
 const config = require("../config");
 const { globalThrottle } = require("./globalThrottle");
 const { persistence: defaultPersistence } = require("./persistence");
+const { selectedFormats } = require("./formats");
 
 /**
  * In-memory job registry. Suitable for a single server instance
@@ -13,11 +14,12 @@ const { persistence: defaultPersistence } = require("./persistence");
  * multiple instances.
  */
 class JobStore {
-  constructor({ persistence = defaultPersistence, restore = true, persist = true } = {}) {
+  constructor({ persistence = defaultPersistence, restore = true, persist = true, dataDir } = {}) {
     this.jobs = new Map();
     this.listeners = new Map();
     this.persistence = persistence;
     this.persist = persist;
+    this.dataDir = dataDir || persistence.dataDir || config.DATA_DIR;
     this._ticker = setInterval(() => this._sweep(), 60_000);
     this._ticker.unref?.();
     if (restore) this.restore();
@@ -34,6 +36,7 @@ class JobStore {
       }
       saved.userPaused = false;
       saved.downloadPaused = false;
+      saved.activeDownloads = 0;
       saved.pauseWaiters = [];
       this.jobs.set(saved.id, saved);
       this.persistence.saveJob(saved);
@@ -72,6 +75,7 @@ class JobStore {
       endChapter: null,
       partialPaths: [],
       tempCleaned: false,
+      activeDownloads: 0,
       downloadPaused: false,
       userPaused: false,
       pauseWaiters: [],
@@ -90,6 +94,16 @@ class JobStore {
       error: null,
       pdfPath: null,
       cbzPath: null,
+      artifacts: { pdf: null, cbz: null },
+      validation: { status: "not-built", reasons: [], checkedAt: null },
+      warnings: [],
+      providers: [],
+      sourceUrls: [],
+      settingsSnapshot: null,
+      pdfPageCount: 0,
+      cbzEntryCount: 0,
+      imageCount: 0,
+      chaptersInExport: 0,
       createdAt,
       finishedAt: null,
       ...initial,
@@ -117,13 +131,24 @@ class JobStore {
     const runningExportable =
       j.status === "running" && !j.tempCleaned && completed > 0;
     const downloads = {};
+    const invalidOutput = j.validation?.status === "invalid";
     if (j.status === "complete") {
-      if (j.pdfPath) downloads.pdf = `/api/jobs/${j.id}/download?format=pdf`;
-      if (artifactPath(j, "cbz")) downloads.cbz = `/api/jobs/${j.id}/download?format=cbz`;
+      if (j.pdfPath && !invalidOutput) downloads.pdf = `/api/jobs/${j.id}/download?format=pdf`;
+      if (artifactPath(j, "cbz") && !invalidOutput) downloads.cbz = `/api/jobs/${j.id}/download?format=cbz`;
     } else if (runningExportable) {
-      downloads.pdf = `/api/jobs/${j.id}/download?format=pdf`;
-      downloads.cbz = `/api/jobs/${j.id}/download?format=cbz`;
+      for (const format of selectedFormats(j)) {
+        downloads[format] = `/api/jobs/${j.id}/download?format=${format}`;
+      }
     }
+    const chapterData = Object.values(j.chapters || {});
+    const providerNames = uniqueStrings([
+      ...(j.providers || []).map((p) => p.name || p.provider || p),
+      ...chapterData.map((data) => data.provider),
+    ]);
+    const providerIds = uniqueStrings([
+      ...(j.providers || []).map((p) => p.id || p.providerId),
+      ...chapterData.flatMap((data) => data.providerIds || (data.providerId ? [data.providerId] : [])),
+    ]);
     return {
       id: j.id,
       status: j.status,
@@ -164,6 +189,17 @@ class JobStore {
       finishedAt: j.finishedAt,
       downloads,
       downloadUrl: downloads.pdf ? `/api/jobs/${j.id}/download` : null,
+      artifacts: j.artifacts || { pdf: null, cbz: null },
+      validation: j.validation || { status: "not-built", reasons: [], checkedAt: null },
+      warnings: j.warnings || [],
+      providers: providerNames,
+      providerIds,
+      sourceUrls: j.sourceUrls?.length ? j.sourceUrls : sourceUrlsFromJob(j),
+      settingsSnapshot: j.settingsSnapshot || j.settings || null,
+      pdfPageCount: j.pdfPageCount || 0,
+      cbzEntryCount: j.cbzEntryCount || 0,
+      imageCount: j.imageCount || 0,
+      chaptersInExport: j.chaptersInExport || completed,
       partialDownload: runningExportable,
     };
   }
@@ -214,6 +250,14 @@ class JobStore {
     }
   }
 
+  beginDownload(job) {
+    job.activeDownloads = (Number(job.activeDownloads) || 0) + 1;
+  }
+
+  endDownload(job) {
+    job.activeDownloads = Math.max(0, (Number(job.activeDownloads) || 0) - 1);
+  }
+
   setDownloadPause(job, paused) {
     job.downloadPaused = Boolean(paused);
     if (!job.downloadPaused && !job.userPaused) this._wakeWaiters(job);
@@ -254,11 +298,36 @@ class JobStore {
     return getRetryable(job, chapterKeys);
   }
 
-  finish(job, status, { error, pdfPath, cbzPath, resumable = false } = {}) {
+  finish(
+    job,
+    status,
+    {
+      error,
+      pdfPath,
+      cbzPath,
+      resumable = false,
+      artifacts,
+      validation,
+      warnings,
+      settingsSnapshot,
+      pdfPageCount,
+      cbzEntryCount,
+      imageCount,
+      chaptersInExport,
+    } = {},
+  ) {
     job.status = status;
     job.error = error || null;
     if (pdfPath) job.pdfPath = pdfPath;
     if (cbzPath) job.cbzPath = cbzPath;
+    if (artifacts) job.artifacts = artifacts;
+    if (validation) job.validation = validation;
+    if (warnings) job.warnings = warnings;
+    if (settingsSnapshot) job.settingsSnapshot = settingsSnapshot;
+    if (Number.isFinite(pdfPageCount)) job.pdfPageCount = pdfPageCount;
+    if (Number.isFinite(cbzEntryCount)) job.cbzEntryCount = cbzEntryCount;
+    if (Number.isFinite(imageCount)) job.imageCount = imageCount;
+    if (Number.isFinite(chaptersInExport)) job.chaptersInExport = chaptersInExport;
     job.resumable = Boolean(resumable && status === "failed");
     job.finishedAt = Date.now();
     this._persist(job);
@@ -269,7 +338,7 @@ class JobStore {
     const now = Date.now();
     for (const job of this.jobs.values()) {
       const done = job.status === "complete" || job.status === "failed";
-      if (done && now - job.finishedAt > config.JOB_TTL_MS) {
+      if (done && !job.activeDownloads && now - job.finishedAt > config.JOB_TTL_MS) {
         removeJobArtifacts(job);
         if (job.uploadedCoverPath) this.persistence.deleteCoverUpload(job.uploadedCoverPath);
         this.persistence.deleteJob(job.id);
@@ -285,23 +354,34 @@ class JobStore {
         this._persist(job);
       }
     }
+    cleanupTransientFiles({ jobs: this.jobs.values(), dataDir: this.dataDir });
   }
 }
 
-module.exports = { JobStore, removeJobArtifacts, clearJobTempFiles, artifactPath };
+module.exports = {
+  JobStore,
+  removeJobArtifacts,
+  clearJobTempFiles,
+  cleanupTransientFiles,
+  artifactPath,
+};
 
 function getCompletedChapterCount(job) {
   return Object.values(job.chapters || {}).filter((data) => data.status === "done").length;
 }
 
 function artifactPath(job, format) {
-  if (format !== "cbz") return job.pdfPath || null;
-  if (job.cbzPath) return job.cbzPath;
-  if (job.pdfPath) {
-    const inferred = job.pdfPath.replace(/\.pdf$/i, ".cbz");
-    if (fs.existsSync(inferred)) return inferred;
+  const wanted = format === "cbz" ? "cbz" : "pdf";
+  const primary = wanted === "cbz" ? job.cbzPath : job.pdfPath;
+  if (primary && fs.existsSync(primary)) return primary;
+  for (const candidate of [job.pdfPath, job.cbzPath].filter(Boolean)) {
+    const inferred = candidate.replace(/\.(pdf|cbz)$/i, `.${wanted}`);
+    if (inferred === candidate || !fs.existsSync(inferred)) continue;
+    if (wanted === "cbz") job.cbzPath = inferred;
+    else job.pdfPath = inferred;
+    return inferred;
   }
-  return null;
+  return primary || null;
 }
 
 function removeJobArtifacts(job) {
@@ -345,6 +425,95 @@ function clearJobTempFiles(job) {
   job.tempCleaned = true;
 }
 
+function collectTmpFiles(dir, found = []) {
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return found;
+  }
+  for (const entry of entries) {
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) collectTmpFiles(fullPath, found);
+    else if (entry.isFile() && entry.name.endsWith(".tmp")) found.push(fullPath);
+  }
+  return found;
+}
+
+function removePathForCleanup(target, result, key) {
+  try {
+    let stat = null;
+    try {
+      stat = fs.lstatSync(target);
+    } catch {}
+    fs.rmSync(target, { recursive: true, force: true });
+    result[key] += 1;
+    if (stat && stat.isFile()) result.bytes += stat.size;
+  } catch {}
+}
+
+function cleanupTransientFiles({ jobs = [], dataDir = config.DATA_DIR, aggressive = false, now = Date.now() } = {}) {
+  const result = { tmpFiles: 0, partialFiles: 0, jobTempEntries: 0, orphanDirs: 0, bytes: 0 };
+  const jobList = [...jobs];
+  const jobsDir = path.join(dataDir, "jobs");
+  const uploadsDir = path.join(dataDir, "uploads");
+
+  for (const dir of [dataDir, jobsDir, uploadsDir]) {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.isDirectory() || !entry.name.endsWith(".tmp")) continue;
+      const fullPath = path.join(dir, entry.name);
+      if (!aggressive) {
+        try {
+          if (now - fs.statSync(fullPath).mtimeMs < 60_000) continue;
+        } catch {
+          continue;
+        }
+      }
+      removePathForCleanup(fullPath, result, "tmpFiles");
+    }
+  }
+
+  for (const job of jobList) {
+    for (const partialPath of job.partialPaths || []) {
+      if (partialPath) removePathForCleanup(partialPath, result, "partialFiles");
+    }
+    const done = job.status === "complete" || job.status === "failed";
+    if (!job.tmpDir || !fs.existsSync(job.tmpDir)) continue;
+    if (!done || job.activeDownloads > 0) {
+      if (aggressive) {
+        for (const tempFile of collectTmpFiles(job.tmpDir)) {
+          removePathForCleanup(tempFile, result, "tmpFiles");
+        }
+      }
+      continue;
+    }
+    const before = fs.readdirSync(job.tmpDir).length;
+    clearJobTempFiles(job);
+    const after = fs.existsSync(job.tmpDir) ? fs.readdirSync(job.tmpDir).length : 0;
+    result.jobTempEntries += Math.max(0, before - after);
+  }
+
+  const referenced = new Set(jobList.map((job) => job.tmpDir).filter(Boolean).map((dir) => path.resolve(dir)));
+  let dirEntries = [];
+  try {
+    dirEntries = fs.readdirSync(jobsDir, { withFileTypes: true });
+  } catch {}
+  for (const entry of dirEntries) {
+    if (!entry.isDirectory()) continue;
+    const fullPath = path.join(jobsDir, entry.name);
+    if (referenced.has(path.resolve(fullPath))) continue;
+    removePathForCleanup(fullPath, result, "orphanDirs");
+  }
+
+  return result;
+}
+
 function getResumableKeys(job) {
   return Object.entries(job.chapters || {})
     .filter(([, data]) => data.status !== "done" && !/locked\/premium/.test(data.reason || ""))
@@ -359,4 +528,19 @@ function getRetryable(job, chapterKeys = null) {
     .filter(([ch]) => !allowed || allowed.has(Number(ch)))
     .map(([ch]) => Number(ch))
     .sort((a, b) => a - b);
+}
+
+function uniqueStrings(values) {
+  return [...new Set(values.filter(Boolean).map(String))];
+}
+
+function sourceUrlsFromJob(job) {
+  const urls = [];
+  if (job.url) urls.push(job.url);
+  if (job.prologueUrl) urls.push(job.prologueUrl);
+  for (const url of Object.values(job.chapterUrls || {})) urls.push(url);
+  for (const parts of Object.values(job.chapterParts || {})) {
+    for (const url of parts || []) urls.push(url);
+  }
+  return uniqueStrings(urls);
 }

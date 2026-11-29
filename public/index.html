@@ -177,6 +177,35 @@
       text-decoration: none;
       font-size: 15px;
     }
+    .download-receipt {
+      margin-top: 10px;
+      padding: 9px 12px;
+      border: 1px solid rgba(52, 211, 153, 0.3);
+      border-radius: 9px;
+      background: rgba(52, 211, 153, 0.08);
+      color: var(--ok);
+      font-size: 12px;
+      line-height: 1.5;
+      overflow-wrap: anywhere;
+    }
+    .detail-manifests {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 8px;
+      margin-top: 10px;
+    }
+    .detail-manifests a {
+      background: transparent;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      color: var(--accent-2);
+      font-size: 12px;
+      font-weight: 700;
+      padding: 6px 11px;
+      text-decoration: none;
+    }
+    .detail-manifests a:hover { border-color: var(--accent); }
     .chapter-list {
       margin-top: 12px;
       max-height: 320px;
@@ -648,6 +677,49 @@
       color: #240608;
       font-weight: 700;
     }
+    .import-text {
+      width: 100%;
+      min-height: 180px;
+      resize: vertical;
+      background: #100e15;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      color: var(--text);
+      padding: 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      line-height: 1.5;
+      outline: none;
+    }
+    .import-text:focus { border-color: var(--accent); }
+    .import-progress {
+      min-height: 16px;
+      margin-top: 8px;
+      font-size: 12px;
+      color: var(--accent-2);
+      overflow-wrap: anywhere;
+    }
+    .import-issues {
+      max-height: 140px;
+      overflow-y: auto;
+      margin-top: 8px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: #100e15;
+    }
+    .import-issues-title {
+      padding: 6px 9px;
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--warn);
+    }
+    .import-issue {
+      padding: 5px 9px;
+      border-top: 1px solid var(--border);
+      font-size: 11px;
+      color: var(--warn);
+      overflow-wrap: anywhere;
+    }
     .hidden { display: none !important; }
     .first-chapter { margin-top: 18px; }
     .first-chapter form { display: flex; gap: 10px; }
@@ -720,6 +792,19 @@
       font-size: 19px;
       line-height: 1;
     }
+    .jobs-head-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .jobs-import {
+      background: transparent;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      color: var(--muted);
+      padding: 6px 10px;
+      font-size: 11px;
+    }
     .jobs-list {
       display: flex;
       flex-direction: column;
@@ -746,6 +831,11 @@
     .job-row.selected {
       border-color: var(--accent);
       background: rgba(145, 63, 226, 0.12);
+    }
+    .job-row:focus-visible,
+    .archive-row:focus-visible {
+      outline: 2px solid var(--accent-2);
+      outline-offset: 2px;
     }
     .job-row-top {
       display: flex;
@@ -799,11 +889,13 @@
       color: #06281a;
     }
     .job-row-pause,
-    .job-row-archive {
+    .job-row-archive,
+    .job-row-manifest {
       background: transparent;
       border: 1px solid var(--border);
       color: var(--muted);
     }
+    .job-row-manifest { color: var(--accent-2); }
     .job-row-archive:hover {
       border-color: rgba(248, 113, 113, 0.55);
       color: var(--err);
@@ -865,6 +957,15 @@
       text-overflow: ellipsis;
       white-space: nowrap;
     }
+    .archive-row-meta {
+      min-width: 0;
+      max-width: 45%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: 10px;
+      color: var(--muted);
+    }
     .archive-row-status {
       flex-shrink: 0;
       font-size: 10px;
@@ -896,11 +997,13 @@
       color: #06281a;
     }
     .archive-row-rerun,
-    .archive-row-delete {
+    .archive-row-delete,
+    .archive-row-manifest {
       background: transparent;
       border: 1px solid var(--border);
       color: var(--muted);
     }
+    .archive-row-manifest { color: var(--accent-2); }
     .archive-row-delete:hover { border-color: var(--err); color: var(--err); }
     .jobs-hint {
       margin-top: 12px;
@@ -1244,7 +1347,7 @@
       />
       <button type="submit" id="start-btn">Find chapters</button>
     </form>
-    <div class="error hidden" id="error"></div>
+    <div class="error hidden" id="error" role="alert"></div>
     <div class="detected hidden" id="detected">Detected: <b id="detected-kind"></b></div>
 
     <div class="first-chapter hidden" id="first-chapter">
@@ -1346,6 +1449,8 @@
       <a id="download-link" href="#">Download PDF</a>
       <a id="download-cbz-link" class="hidden" href="#">Download CBZ</a>
     </div>
+    <div class="download-receipt hidden" id="download-receipt" role="status" aria-live="polite" aria-atomic="true"></div>
+    <div class="detail-manifests hidden" id="detail-manifests" aria-label="Export manifests"></div>
     <div class="job-actions hidden" id="job-actions">
       <button type="button" id="pause-btn">Pause export</button>
     </div>
@@ -1397,12 +1502,42 @@
         </div>
       </div>
     </div>
+
+    <div class="modal-backdrop hidden" id="duplicate-modal" role="dialog" aria-modal="true" aria-labelledby="duplicate-modal-title">
+      <div class="modal">
+        <h2 id="duplicate-modal-title">This export looks familiar</h2>
+        <p id="duplicate-text" aria-live="polite"></p>
+        <div class="modal-actions">
+          <button type="button" class="secondary" id="duplicate-archive">Go to archive</button>
+          <button type="button" class="secondary" id="duplicate-cancel">Cancel</button>
+          <button type="button" id="duplicate-continue">Continue anyway</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="modal-backdrop hidden" id="import-modal" role="dialog" aria-modal="true" aria-labelledby="import-modal-title">
+      <div class="modal wide">
+        <h2 id="import-modal-title">Import a list of links</h2>
+        <p>Paste one series or chapter URL per line. Up to 20 links are discovered as separate drafts.</p>
+        <label class="settings-label" for="import-text">Links</label>
+        <textarea class="import-text" id="import-text" autocomplete="off" spellcheck="false" aria-describedby="import-progress"></textarea>
+        <div class="import-progress" id="import-progress" role="status" aria-live="polite"></div>
+        <div class="import-issues hidden" id="import-issues" aria-live="polite"></div>
+        <div class="modal-actions">
+          <button type="button" class="secondary" id="import-cancel">Cancel</button>
+          <button type="button" id="import-start">Import</button>
+        </div>
+      </div>
+    </div>
     </div>
 
     <aside class="card jobs-card" aria-label="Jobs">
       <div class="jobs-head">
         <b>Jobs</b>
-        <button type="button" class="jobs-add" id="jobs-new" aria-label="New export" title="New export">+</button>
+        <div class="jobs-head-actions">
+          <button type="button" class="jobs-import" id="jobs-import" aria-label="Import a list of links" title="Import a list of links">Import list</button>
+          <button type="button" class="jobs-add" id="jobs-new" aria-label="New export" title="New export">+</button>
+        </div>
       </div>
       <div class="throttle-status hidden" id="throttle-status">
         <span>Shared throttle: <b id="throttle-profile">Balanced</b></span>
@@ -1413,7 +1548,7 @@
         <div class="jobs-empty" id="jobs-empty">No exports yet.</div>
       </div>
       <div class="archive-head">
-        <button type="button" class="archive-toggle" id="archive-toggle" aria-expanded="false">
+        <button type="button" class="archive-toggle" id="archive-toggle" aria-expanded="false" aria-controls="archive-list">
           <span>Archive</span>
           <span class="archive-count" id="archive-count">0</span>
         </button>

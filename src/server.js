@@ -3,12 +3,13 @@
 const path = require("path");
 const express = require("express");
 const config = require("./config");
-const { JobStore } = require("./jobs/store");
+const { JobStore, cleanupTransientFiles } = require("./jobs/store");
 const { createApiRouter } = require("./routes/api");
 const { debugLog } = require("./debug");
 
 const app = express();
 const store = new JobStore();
+cleanupTransientFiles({ jobs: store.jobs.values(), dataDir: config.DATA_DIR, aggressive: true });
 
 app.disable("x-powered-by");
 app.use(express.json({ limit: config.API_JSON_LIMIT }));

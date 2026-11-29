@@ -3,6 +3,12 @@
 const fs = require("fs");
 const archiver = require("archiver");
 const sharp = require("sharp");
+const {
+  tempArtifactPath,
+  removeTempArtifact,
+  commitArtifact,
+  validateArtifact,
+} = require("../jobs/artifactValidation");
 
 const FORMAT_EXTENSIONS = {
   jpeg: "jpg",
@@ -38,8 +44,9 @@ async function detectFormat(buffer) {
 class CbzBuilder {
   constructor(outputPath, { level = 6 } = {}) {
     this.outputPath = outputPath;
+    this.tempOutputPath = tempArtifactPath(outputPath);
     this.entries = [];
-    this.stream = fs.createWriteStream(outputPath);
+    this.stream = fs.createWriteStream(this.tempOutputPath);
     this.archive = archiver("zip", { zlib: { level } });
     this.archive.on("error", (err) => this.stream.destroy(err));
     this.archive.pipe(this.stream);
@@ -75,13 +82,32 @@ class CbzBuilder {
     return added;
   }
 
-  finish() {
-    return new Promise((resolve, reject) => {
-      this.stream.once("close", resolve);
-      this.stream.once("error", reject);
-      this.archive.once("error", reject);
-      this.archive.finalize().catch(reject);
+  async finish({ expectedEntries = 0 } = {}) {
+    try {
+      await new Promise((resolve, reject) => {
+        this.stream.once("close", resolve);
+        this.stream.once("error", reject);
+        this.archive.once("error", reject);
+        this.archive.finalize().catch(reject);
+      });
+    } catch (err) {
+      removeTempArtifact(this.tempOutputPath);
+      throw err;
+    }
+
+    const validation = await validateArtifact(this.tempOutputPath, "cbz", {
+      entries: expectedEntries || this.entries.length,
     });
+    if (!validation.ok) {
+      removeTempArtifact(this.tempOutputPath);
+      throw new Error(`CBZ validation failed: ${validation.reasons.join(" ")}`);
+    }
+    commitArtifact(this.tempOutputPath, this.outputPath);
+    return {
+      ...validation,
+      entryCount: validation.entryCount,
+      builtAt: Date.now(),
+    };
   }
 }
 
