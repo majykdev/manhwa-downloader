@@ -99,7 +99,7 @@ test("parseGenericChapterImages ignores avatars and non-image assets", () => {
   assert.deepStrictEqual(urls, ["https://cdn.site.com/pg/01.jpg"]);
 });
 
-test("JobStore findRetryable returns skipped chapters except locked ones", () => {
+test("JobStore findRetryable returns every skipped chapter, including locked ones", () => {
   const store = new JobStore();
   const job = store.create({ kind: "generic", chapterUrls: ["a", "b", "c", "d"] });
   store.setChapter(job, 0, { status: "done", pagesDone: 5, pagesTotal: 5 });
@@ -109,7 +109,7 @@ test("JobStore findRetryable returns skipped chapters except locked ones", () =>
   });
   store.setChapter(job, 2, { status: "skipped", reason: "locked/premium" });
   store.setChapter(job, 3, { status: "skipped", reason: "blocked by captcha" });
-  assert.deepStrictEqual(store.findRetryable(job), [1, 3]);
+  assert.deepStrictEqual(store.findRetryable(job), [1, 2, 3]);
   assert.deepStrictEqual(store.findRetryable(job, ["3"]), [3]);
 });
 

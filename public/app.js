@@ -1706,7 +1706,7 @@ function renderDetail(snap, state, { archived = false } = {}) {
     show(retryBox);
     retryBtn.textContent = snap.tempCleaned
       ? "Rebuild PDF from source"
-      : `Retry ${snap.retryable.length} failed chapter(s)`;
+      : `Retry ${snap.retryable.length} skipped chapter(s)`;
   } else {
     hide(retryBox);
   }
@@ -4029,7 +4029,7 @@ function openRetryModal() {
         (entry) => Number(entry.chapter) === Number(number) || Number(entry.number) === Number(number),
       );
       const label = chapter?.label ?? number;
-      const reason = chapter?.reason || "failed";
+      const reason = chapter?.reason || "skipped";
       return `<label class="retry-row"><input type="checkbox" value="${escapeHtml(number)}" checked /><span>${escapeHtml(/^(chapter|prologue)\b/i.test(String(label)) ? label : `Chapter ${label}`)}<small>${escapeHtml(reason)}</small></span></label>`;
     })
     .join("");
@@ -4077,7 +4077,7 @@ async function retryJob(chapterKeys = null, rebuild = false) {
     setError("Network error while retrying.");
   } finally {
     retryBtn.disabled = false;
-    retryBtn.textContent = "Retry failed chapters";
+    retryBtn.textContent = "Retry skipped chapters";
     retrySelectedBtn.disabled = false;
   }
 }

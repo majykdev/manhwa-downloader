@@ -1,6 +1,6 @@
 # Manhwa Downloader
 
-Current release: **v1.0.2-beta.4** (`1.0.2-beta.4`).
+Current release: **v1.0.2-patch-beta.4** (`1.0.2-patch-beta.4`).
 
 A deployable web app that turns a manga/manhwa series into a PDF, CBZ, or both.
 Asura Scans uses a fast numeric path, atsu.moe uses its public JSON API with
@@ -188,7 +188,7 @@ Decimal Atsu parts such as `37.1` and `37.2` are combined with chapter `37` into
 <details>
 <summary>Locked chapters</summary>
 
-Premium or locked chapters with no page images are skipped and reported in the progress log while keeping the spacer so numbering stays consistent.
+Premium or locked chapters with no page images are retried, then skipped if still unreadable, and reported in the progress log while keeping the spacer so numbering stays consistent.
 </details>
 
 </details>
@@ -379,9 +379,9 @@ server restart.
 <details>
 <summary>Retry selection</summary>
 
-Failed chapter retries now include load, captcha, and no-page failures except
-locked/premium chapters. The retry dialog shows each reason and lets you pick
-individual chapters before retrying.
+Locked/premium, captcha, and 403/429/503/520 chapters are retried automatically
+during a job, including the final chapter. Any that still fail remain selectable
+in the retry dialog with their reason shown.
 </details>
 
 </details>
@@ -506,7 +506,7 @@ shared store before scaling horizontally.
 | `POST` | `/api/covers` | Body `{ "dataUrl": "data:image/jpeg;base64,..." }` → `{ "coverToken" }` for a locally uploaded cover image. |
 | `POST` | `/api/scrape` | Body `{ "discoveryToken": "...", "chapterUrlOverrides": {}, "addedChapters": [{ "number": 58, "url": "..." }], "coverUrl": "...", "coverToken": "...", "includeChapterKeys": [58, 59], "seriesKey": "asura:example", "sourceOrder": [], "enabledSourceIds": [], "chapterOverrides": {}, "settings": { ... } }` → `{ "jobId" }`. Also accepts the legacy direct-url body. `includeChapterKeys` exports only those logical chapters. Responds `422 NEED_FIRST_CHAPTER` when no chapter list is found and `400` when no chapter matches the range. |
 | `POST` | `/api/jobs/:id/continue` | Resumes a saved job from its last completed chapters, including jobs interrupted by a restart. |
-| `POST` | `/api/jobs/:id/retry` | Re-scrapes selected retryable chapters (all skipped failures except locked/premium) and rebuilds the selected PDF/CBZ outputs using the current job settings. Body `{ "chapterKeys": [3, 7] }` is optional. |
+| `POST` | `/api/jobs/:id/retry` | Re-scrapes selected skipped chapters, including locked/premium and rate-limited chapters, and rebuilds the selected PDF/CBZ outputs using the current job settings. Body `{ "chapterKeys": [3, 7] }` is optional. |
 | `POST` | `/api/jobs/:id/pause` | Pauses a running job and returns a paused snapshot. |
 | `POST` | `/api/jobs/:id/resume` | Resumes a paused job. |
 | `GET` | `/api/jobs/:id` | Job snapshot: phase, status, chapter progress, completed count, pages, skips, log, speed/throttle state, settings, provider names/IDs, source URLs, artifact paths/sizes/counts, validation state, warnings, and PDF/CBZ download URLs. |
@@ -523,6 +523,8 @@ or deployment platform's environment. Key knobs:
 
 - `PORT` (3001) — HTTP port.
 - `CHAPTER_DELAY_MS` (400) — delay between chapter requests; raise it to be friendlier to source sites.
+- `CHAPTER_FETCH_RETRIES` (2) — extra attempts for locked/premium, captcha, and 403/429/503/520 chapters.
+- `CHAPTER_RETRY_BACKOFF_MS` (2000) — base exponential backoff for those retries, capped at 15s.
 - `IMAGE_PARALLELISM` (4) — concurrent image downloads within a chapter.
 - `MAX_IMAGES_PER_CHAPTER` (200) — hard cap on page images scraped per chapter.
 - `PDF_MAX_PAGE_WIDTH` (390) — PDF page width in points; phone-friendly by default, with height following the image aspect ratio.
@@ -538,6 +540,6 @@ or deployment platform's environment. Key knobs:
 
 ## Notes
 
-- Scraping public sites can trigger rate limits or Cloudflare blocks. The client retries with exponential backoff, and jobs adapt concurrency and delay after 403/429/503/520 responses, timeouts, and challenge pages. Use Auto speed or raise `CHAPTER_DELAY_MS` if blocks persist.
+- Scraping public sites can trigger rate limits or Cloudflare blocks. The client retries chapter fetches with exponential backoff, including locked/premium and captcha chapters, and jobs adapt concurrency and delay after 403/429/503/520 responses, timeouts, and challenge pages. Use Auto speed or raise `CHAPTER_DELAY_MS` if blocks persist.
 - Keep only one instance running unless you replace the in-memory `JobStore` with a shared store.
 - Use the app responsibly: respect source-site terms and only download content you have the right to keep.

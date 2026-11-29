@@ -210,17 +210,26 @@ test("retry validates chapter keys and rejects chapters that cannot be retried",
   const store = new JobStore({ persist: false, restore: false });
   t.after(() => clearInterval(store._ticker));
   const running = store.create({ status: "running" });
-  const locked = store.create({
+  const lockedLast = store.create({
     status: "complete",
-    chapters: { 1: { status: "skipped", reason: "locked/premium" } },
+    chapters: {
+      1: { status: "done" },
+      2: { status: "skipped", reason: "locked/premium" },
+    },
   });
+  const noWork = store.create({
+    status: "complete",
+    chapters: { 1: { status: "done" } },
+  });
+
+  assert.deepStrictEqual(store.snapshot(lockedLast.id).retryable, [2]);
 
   await withServer(store, async (base) => {
     const notFinished = await fetch(`${base}/api/jobs/${running.id}/retry`, { method: "POST" });
     assert.strictEqual(notFinished.status, 409);
     assert.match((await notFinished.json()).error, /finished yet/);
 
-    const invalidKeys = await fetch(`${base}/api/jobs/${locked.id}/retry`, {
+    const invalidKeys = await fetch(`${base}/api/jobs/${lockedLast.id}/retry`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ chapterKeys: "1" }),
@@ -228,7 +237,7 @@ test("retry validates chapter keys and rejects chapters that cannot be retried",
     assert.strictEqual(invalidKeys.status, 400);
     assert.match((await invalidKeys.json()).error, /list/);
 
-    const noRetryable = await fetch(`${base}/api/jobs/${locked.id}/retry`, { method: "POST" });
+    const noRetryable = await fetch(`${base}/api/jobs/${noWork.id}/retry`, { method: "POST" });
     assert.strictEqual(noRetryable.status, 409);
     assert.match((await noRetryable.json()).error, /No retryable chapters/);
   });

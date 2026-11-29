@@ -524,7 +524,7 @@ function getResumableKeys(job) {
 function getRetryable(job, chapterKeys = null) {
   const allowed = chapterKeys && new Set(chapterKeys.map(Number));
   return Object.entries(job.chapters || {})
-    .filter(([, d]) => d.status === "skipped" && !/locked\/premium/.test(d.reason || ""))
+    .filter(([, d]) => d.status === "skipped")
     .filter(([ch]) => !allowed || allowed.has(Number(ch)))
     .map(([ch]) => Number(ch))
     .sort((a, b) => a - b);

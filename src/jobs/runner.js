@@ -19,12 +19,13 @@ const {
   isRateLimitError,
 } = require("./speedController");
 const { globalThrottle } = require("./globalThrottle");
+const { classifyFetchOutcome, retryDelayMs } = require("./chapterRetry");
 const {
   debugLog,
   debugChapterDownloaded,
   debugScrapeComplete,
 } = require("../debug");
-const { mapLimit, sanitizeFilename, chapterDisplayLabel } = require("../util");
+const { sleep, mapLimit, sanitizeFilename, chapterDisplayLabel } = require("../util");
 
 const BASE_TMP = path.join(config.DATA_DIR, "jobs");
 fs.mkdirSync(BASE_TMP, { recursive: true });
@@ -56,6 +57,68 @@ function collectWarnings(job) {
     }
   }
   return [...new Set(warnings)].slice(0, 20);
+}
+
+function resolveRetryPolicy(policy = {}) {
+  const retries = Math.min(
+    10,
+    Math.max(0, Number(policy.retries ?? config.CHAPTER_FETCH_RETRIES) || 0),
+  );
+  const baseDelayMs = Math.max(
+    0,
+    Number(policy.baseDelayMs ?? config.CHAPTER_RETRY_BACKOFF_MS) || 0,
+  );
+  return {
+    retries,
+    baseDelayMs,
+    respectCooldown: policy.respectCooldown !== false,
+  };
+}
+
+async function fetchChapterWithRetries(label, store, job, fetcher, handleFailure, policy = {}) {
+  const { retries, baseDelayMs, respectCooldown } = resolveRetryPolicy(policy);
+  const maxAttempts = retries + 1;
+  let chap = null;
+  let error = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    await store.waitForResume(job);
+    chap = null;
+    error = null;
+    try {
+      chap = await fetcher();
+      await store.waitForResume(job);
+    } catch (err) {
+      error = err;
+    }
+
+    const retryKind = chap
+      ? classifyFetchOutcome({ outcome: chap })
+      : classifyFetchOutcome({ error });
+    if (!retryKind || attempt >= maxAttempts) break;
+
+    if (retryKind === "rate-limit") {
+      if (error) handleFailure(error);
+      else handleFailure({ status: 403, cloudflareBlock: true });
+    }
+
+    const waitMs = retryDelayMs(attempt, {
+      baseDelayMs,
+      cooldownRemainingMs:
+        retryKind === "rate-limit" && respectCooldown
+          ? globalThrottle.snapshot().cooldownRemainingMs
+          : 0,
+    });
+    const reason = retryKind === "locked" ? "locked/premium" : "rate limited";
+    store.pushLog(
+      job,
+      `${label}: ${reason}; retrying (${attempt + 1}/${maxAttempts}) in ${Math.ceil(waitMs / 1000)}s…`,
+    );
+    await sleep(waitMs);
+    await store.waitForResume(job);
+  }
+
+  return { chap, error };
 }
 
 function cleanupTempArtifacts(job) {
@@ -305,20 +368,27 @@ async function runJob(store, job, { retry = false, retryKeys = null, continueJob
   }
 }
 
-async function processChapter(store, job, key, speed, handleFailure) {
+async function processChapter(store, job, key, speed, handleFailure, options = {}) {
   store.setChapter(job, key, { status: "scraping", pagesDone: 0, pagesTotal: 0, reason: null });
   job.currentChapter = key;
 
   const data = job.chapters[key] || {};
   const label = data.label ?? key;
-  let chap;
-  try {
-    chap = await fetchChap(job, key);
-    await store.waitForResume(job);
-  } catch (err) {
-    handleFailure(err);
-    const reason = `load failed (${err.status || err.code || "error"})`;
-    store.pushLog(job, `${label}: failed to load (${err.status || err.code || "error"}) — skipped.`);
+  const fetcher = options.fetcher || fetchChap;
+  const { chap, error: fetchError } = await fetchChapterWithRetries(
+    label,
+    store,
+    job,
+    () => fetcher(job, key),
+    handleFailure,
+    options.retryPolicy,
+  );
+
+  if (fetchError) {
+    handleFailure(fetchError);
+    const errorLabel = fetchError.status || fetchError.code || "error";
+    const reason = `load failed (${errorLabel})`;
+    store.pushLog(job, `${label}: failed to load (${errorLabel}) — skipped.`);
     store.setChapter(job, key, { status: "skipped", reason });
     recordReliability(job, key, "skipped", reason);
     job.skipped += 1;
@@ -702,7 +772,7 @@ async function prepareImage(buffer, scale = 1) {
   };
 }
 
-async function fetchPrologue(store, job, dir, handleFailure) {
+async function fetchPrologue(store, job, dir, handleFailure, options = {}) {
   if (job.hasPrologue) return;
   const prologueUrl =
     job.prologueUrl || (job.kind === "asura" ? asura.chapterUrl(job.slug, 0) : null);
@@ -710,12 +780,20 @@ async function fetchPrologue(store, job, dir, handleFailure) {
   const start = job.startChapter ?? job.firstChapter;
   if (Number.isFinite(start) && Number(start) > 0) return;
 
-  let chap;
-  try {
-    chap = await fetchChapterByUrl(prologueUrl);
-  } catch (err) {
-    handleFailure(err);
-    store.pushLog(job, `Prologue: check failed (${err.status || err.code || "error"}) — skipping.`);
+  const { chap, error: fetchError } = await fetchChapterWithRetries(
+    "Prologue",
+    store,
+    job,
+    () => fetchChapterByUrl(prologueUrl),
+    handleFailure,
+    options.retryPolicy,
+  );
+  if (fetchError) {
+    handleFailure(fetchError);
+    store.pushLog(
+      job,
+      `Prologue: check failed (${fetchError.status || fetchError.code || "error"}) — skipping.`,
+    );
     return;
   }
   if (chap.notFound) {
@@ -723,7 +801,7 @@ async function fetchPrologue(store, job, dir, handleFailure) {
     return;
   }
   if (chap.blocked) {
-    handleFailure({ status: 403 });
+    handleFailure({ status: 403, cloudflareBlock: true });
     store.pushLog(job, "Chapter 0 has no readable pages — skipping prologue.");
     return;
   }
@@ -853,6 +931,9 @@ function chapterFiles(dir, key) {
 
 module.exports = {
   runJob,
+  processChapter,
+  fetchPrologue,
+  fetchChapterWithRetries,
   buildPdf,
   buildCbz,
   prepareImage,

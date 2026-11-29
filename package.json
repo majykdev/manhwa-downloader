@@ -1,6 +1,6 @@
 {
   "name": "manhwa-downloader",
-  "version": "1.0.2-beta.4",
+  "version": "1.0.2-patch-beta.4",
   "description": "Server-side manga/manhwa scraper that renders a series into PDF or CBZ files.",
   "type": "commonjs",
   "main": "src/server.js",
