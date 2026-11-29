@@ -25,6 +25,31 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+class UpstreamFetchError extends Error {
+  constructor(message, result = {}) {
+    super(message);
+    this.name = "UpstreamFetchError";
+    this.status = result.status;
+    this.code = result.error;
+    this.cloudflareBlock = Boolean(result.cloudflareBlock);
+  }
+}
+
+function htmlFromFetchResult(result, url) {
+  if (result?.error) {
+    throw new UpstreamFetchError(`Could not fetch ${url || "page"}: ${result.error}`, result);
+  }
+  if (result?.cloudflareBlock) {
+    throw new UpstreamFetchError(`Fetch blocked by Cloudflare for ${url || "page"}`, result);
+  }
+  const data = result?.data;
+  const html = Buffer.isBuffer(data) ? data.toString("utf8") : typeof data === "string" ? data : "";
+  if (!html.trim()) {
+    throw new UpstreamFetchError(`Empty response from ${url || "page"}`, result);
+  }
+  return html;
+}
+
 /**
  * GET with retries + exponential backoff. Returns { status, data, headers }.
  * On 403/429 (Cloudflare) it backs off longer; on 404 it retries a couple of
@@ -104,7 +129,12 @@ async function fetchPageSmart(url, { attempts = 2, referer, minDelayMs = 0 } = {
       },
     });
   } catch (err) {
-    return { error: err.status || err.code || err.message || "error", status: err.status };
+    return {
+      error: err.status || err.code || err.message || "error",
+      status: err.status,
+      data: "",
+      headers: {},
+    };
   }
 
   const bodyText = typeof res.data === "string" ? res.data : "";
@@ -123,4 +153,12 @@ async function fetchPageSmart(url, { attempts = 2, referer, minDelayMs = 0 } = {
   return { status: res.status, data: Buffer.from(res.data), headers: res.headers };
 }
 
-module.exports = { client, fetchWithRetry, downloadBuffer, fetchPageSmart, UA };
+module.exports = {
+  client,
+  fetchWithRetry,
+  downloadBuffer,
+  fetchPageSmart,
+  htmlFromFetchResult,
+  UpstreamFetchError,
+  UA,
+};

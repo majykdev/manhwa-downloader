@@ -3,7 +3,11 @@
 const { test } = require("node:test");
 const assert = require("node:assert");
 
-const { resolveChapterBounds } = require("../src/scraper/asura");
+const {
+  discoverRange,
+  fetchChapterFromUrl,
+  resolveChapterBounds,
+} = require("../src/scraper/asura");
 
 test("chapter bounds use actual 1-based links instead of numberOfEpisodes - 1", () => {
   const info = {
@@ -51,4 +55,33 @@ test("chapter count is used when the series page has no chapter links", () => {
     resolveChapterBounds({ numberOfEpisodes: null, chapterNumbers: [] }, null),
     { firstChapter: 1, lastChapter: null },
   );
+});
+
+test("discoverRange reports a failed fetch instead of passing empty data to cheerio", async () => {
+  await assert.rejects(
+    () =>
+      discoverRange("failing-series", null, () => {}, null, async () => ({
+        error: "ENOTFOUND",
+        status: undefined,
+        data: "",
+        headers: {},
+      })),
+    /Could not fetch https:\/\/asurascans\.com\/comics\/failing-series: ENOTFOUND/,
+  );
+});
+
+test("fetchChapterFromUrl marks Cloudflare blocks", async () => {
+  const chapter = await fetchChapterFromUrl("https://asurascans.com/comics/x/chapter/1", async () => ({
+    status: 403,
+    data: Buffer.from(""),
+    headers: {},
+    cloudflareBlock: true,
+  }));
+  assert.deepStrictEqual(chapter, {
+    images: [],
+    locked: false,
+    blocked: true,
+    notFound: false,
+    title: null,
+  });
 });

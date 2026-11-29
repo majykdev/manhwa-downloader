@@ -1,6 +1,6 @@
 # Manhwa Downloader
 
-Current release: **v1.0.2** (`1.0.2`).
+Current release: **v1.0.2-beta.4** (`1.0.2-beta.4`).
 
 A deployable web app that turns a manga/manhwa series into a PDF, CBZ, or both.
 Asura Scans uses a fast numeric path, atsu.moe uses its public JSON API with
@@ -299,7 +299,7 @@ The progress bar appears only while a job is actively exporting.
 <details>
 <summary>Archive actions</summary>
 
-The `×` action pauses a running job before archiving it, or archives a finished/failed job directly; archiving the last job automatically creates a new blank draft.
+The `×` action pauses a running job before archiving it, or archives a finished/failed job directly. Archiving removes the job from the Jobs list and shows it in the Archive; archiving the last job automatically creates a new blank draft.
 </details>
 
 <details>
@@ -311,7 +311,7 @@ Downloading the final PDF or CBZ from a job also archives it. A short aria-live 
 <details>
 <summary>Archive storage</summary>
 
-The Archive section is collapsed by default and stores records in `localStorage`. Archived jobs keep URL, payload, review, source, provider, validation, and artifact-count metadata for reruns, updates, and manifests.
+The Archive section is collapsed by default and stores records in `localStorage`. Archived jobs keep URL, payload, review, source, provider, validation, and artifact-count metadata for reruns, updates, and manifests. Jobs currently in the Jobs list keep hidden metadata so they never appear as archive rows.
 </details>
 
 <details>
@@ -329,7 +329,7 @@ Valid archives have a one-hour download window; expired archives offer **Rerun**
 <details>
 <summary>Reload archive</summary>
 
-Clicking an archived job loads a fresh editable draft into the main card with its URL, settings, reviewed chapters, sources, cover, and saved progress details.
+Clicking an archived job moves it to the Jobs list as a fresh editable draft with its URL, settings, reviewed chapters, sources, cover, and saved progress details, and removes it from the visible Archive. Archiving that draft returns it to the Archive.
 </details>
 
 <details>

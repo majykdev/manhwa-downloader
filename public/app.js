@@ -2201,10 +2201,43 @@ function loadArchive() {
     .sort((a, b) => (b.finishedAt || b.createdAt || 0) - (a.finishedAt || a.createdAt || 0));
 }
 
+function visibleArchiveRecords() {
+  return loadArchive().filter((record) => !record.inJobs);
+}
+
 function persistArchive(records) {
+  const hidden = records.filter((record) => record.inJobs);
+  const visible = records.filter((record) => !record.inJobs).slice(0, ARCHIVE_LIMIT);
   try {
-    localStorage.setItem(ARCHIVE_KEY, JSON.stringify(records.slice(0, ARCHIVE_LIMIT)));
+    localStorage.setItem(ARCHIVE_KEY, JSON.stringify([...hidden, ...visible]));
   } catch {}
+}
+
+function forgetArchiveDiscovery(record) {
+  if (!record) return;
+  archiveDiscoveryCache.delete(archiveCacheKey(record));
+  archiveDiscoveryCache.delete(record.id);
+}
+
+function markArchiveInJobs(id) {
+  const records = loadArchive();
+  const index = records.findIndex((record) => record.id === id);
+  if (index < 0) return null;
+  records[index].inJobs = true;
+  forgetArchiveDiscovery(records[index]);
+  persistArchive(records);
+  renderArchive();
+  return records[index];
+}
+
+function markArchiveVisible(id) {
+  const records = loadArchive();
+  const index = records.findIndex((record) => record.id === id);
+  if (index < 0) return null;
+  records[index].inJobs = false;
+  persistArchive(records);
+  renderArchive();
+  return records[index];
 }
 
 function archiveRecord(id) {
@@ -2220,7 +2253,7 @@ function upsertArchiveRecord(record) {
   renderArchive();
 }
 
-function captureArchiveStart(jobId, payload, draft) {
+function captureArchiveStart(jobId, payload, draft, sourceArchiveId = null) {
   const url = payload.url || draft?.url || "";
   const captured = {
     id: jobId,
@@ -2239,9 +2272,29 @@ function captureArchiveStart(jobId, payload, draft) {
     review: sanitizeArchiveReview(reviewState),
     sources: sanitizeArchiveSources(sourceState),
   };
+  if (sourceArchiveId && sourceArchiveId !== jobId) {
+    const source = archiveRecord(sourceArchiveId);
+    if (source) {
+      for (const field of ["url", "title", "seriesKey", "firstChapterUrl", "payload", "review", "sources"]) {
+        if (!captured[field] && source[field]) captured[field] = cloneValue(source[field]);
+      }
+      if (captured.startChapter == null && source.startChapter != null) {
+        captured.startChapter = source.startChapter;
+      }
+      if (captured.endChapter == null && source.endChapter != null) {
+        captured.endChapter = source.endChapter;
+      }
+      captured.settings = { ...(source.settings || {}), ...captured.settings };
+      captured.inJobs = true;
+      forgetArchiveDiscovery(source);
+      persistArchive(loadArchive().filter((record) => record.id !== sourceArchiveId));
+    }
+  }
   archiveStartMeta.set(jobId, captured);
   const existing = archiveRecord(jobId);
   if (existing) {
+    existing.inJobs = true;
+    forgetArchiveDiscovery(existing);
     if (!existing.url && captured.url) existing.url = captured.url;
     if (!existing.payload && captured.payload) existing.payload = captured.payload;
     if (!existing.review && captured.review) existing.review = captured.review;
@@ -2261,6 +2314,7 @@ function captureArchiveStart(jobId, payload, draft) {
   }
   const record = {
     ...captured,
+    inJobs: true,
     status: "running",
     finishedAt: null,
     downloadUrl: null,
@@ -2327,10 +2381,18 @@ async function archiveJob(id, { pause = false, archivedBy = "user" } = {}) {
   }
   const snap = state.snap;
   const captured = archiveStartMeta.get(id);
-  const existing = archiveRecord(id);
+  const sourceId = state.archivedFrom;
+  const source = sourceId && sourceId !== id ? archiveRecord(sourceId) : null;
+  const archiveId = source ? sourceId : id;
+  if (source) {
+    forgetArchiveDiscovery(source);
+    persistArchive(loadArchive().filter((record) => record.id !== sourceId && record.id !== id));
+  }
+  const sourceRecord = source ? cloneValue(source) : null;
+  const existing = archiveRecord(archiveId) || sourceRecord;
   const url = state.draft ? state.url || "" : captured?.url || existing?.url || "";
-  const record = existing || {
-    id,
+  const record = existing ? { ...existing, id: archiveId } : {
+    id: archiveId,
     title: snap?.title || captured?.title || state.title || "Untitled export",
     url,
     status: snap?.status || state.status || "draft",
@@ -2360,6 +2422,7 @@ async function archiveJob(id, { pause = false, archivedBy = "user" } = {}) {
     sources: state.draft ? sanitizeArchiveSources(state.sources) : captured?.sources || null,
     archivedBy,
   };
+  record.inJobs = false;
   if (!record.archivedBy) record.archivedBy = archivedBy;
   if (!record.url && url) record.url = url;
   if (!record.payload && captured?.payload) record.payload = captured.payload;
@@ -2407,6 +2470,7 @@ async function archiveJob(id, { pause = false, archivedBy = "user" } = {}) {
 function openArchivedJob(id) {
   const record = archiveRecord(id);
   if (!record) return;
+  markArchiveInJobs(id);
   if (autoDiscoverTimer) clearTimeout(autoDiscoverTimer);
   archiveRerun = null;
   discoveryGeneration += 1;
@@ -2494,7 +2558,7 @@ function findDuplicateMatches({ seriesKey, chapterKeys } = {}) {
   const signature = chapterKeySignature(chapterKeys);
   if (!key || !signature) return [];
   const matches = [];
-  for (const record of loadArchive()) {
+  for (const record of visibleArchiveRecords()) {
     const recordKey = normalizedSeriesKey(
       record.seriesKey || record.detail?.seriesKey || seriesKeyFromUrl(record.url),
     );
@@ -2548,7 +2612,7 @@ function parseImportList(text) {
   for (const state of jobs.values()) {
     if (state.url) existing.add(String(state.url).toLowerCase());
   }
-  for (const record of loadArchive()) {
+  for (const record of visibleArchiveRecords()) {
     if (record.url) existing.add(String(record.url).toLowerCase());
   }
   const urls = [];
@@ -2772,7 +2836,7 @@ function queueArchiveDiscoveryCheck(cacheKey, record, key) {
 
 function renderArchive() {
   if (!archiveListBox) return;
-  const records = loadArchive();
+  const records = visibleArchiveRecords();
   if (lastArchiveRenderCount !== null && records.length > lastArchiveRenderCount) {
     if (archiveToggle && archiveListBox.classList.contains("hidden")) {
       show(archiveListBox);
@@ -2888,6 +2952,7 @@ function renderArchive() {
         seriesKey: key,
         settings: record.settings,
         archiveCacheKey: cacheKey,
+        archiveId: record.id,
       };
       if (cached?.state === "available" && cached.discoveryResult && cached.newKeys.length > 0) {
         options.discoveryResult = cached.discoveryResult;
@@ -2916,7 +2981,9 @@ function rerunArchivedJob(id) {
   }
   clearError();
   if (autoDiscoverTimer) clearTimeout(autoDiscoverTimer);
+  markArchiveInJobs(id);
   const draft = createDraftJob({ select: true });
+  draft.archivedFrom = id;
   draft.url = record.url;
   draft.seriesKey = record.seriesKey || record.detail?.seriesKey || seriesKeyFromUrl(record.url);
   draft.settings = { ...DEFAULT_SETTINGS, ...(record.settings || {}) };
@@ -2927,6 +2994,7 @@ function rerunArchivedJob(id) {
   renderSettings();
   archiveRerun = {
     generation: discoveryGeneration + 1,
+    sourceArchiveId: id,
     review: cloneValue(record.review),
     sources: cloneValue(record.sources),
     payload: cloneValue(record.payload),
@@ -2938,6 +3006,7 @@ function rerunArchivedJob(id) {
 function applyArchiveRerun() {
   const rerun = archiveRerun;
   if (!rerun) return;
+  const sourceArchiveId = rerun.sourceArchiveId || null;
   archiveRerun = null;
   if (reviewState && rerun.review) {
     for (const saved of rerun.review.chapters || []) {
@@ -2992,7 +3061,7 @@ function applyArchiveRerun() {
     setError(err.message);
     return;
   }
-  startJob(payload);
+  startJob(payload, { sourceArchiveId });
 }
 
 function serializeDraft(state) {
@@ -3152,7 +3221,12 @@ function hydrateDraftIntoComposer(state) {
 function convertDraftToServerJob(draftId, serverId) {
   const entries = [...jobs.entries()];
   const index = entries.findIndex(([id]) => id === draftId);
-  const realState = { id: serverId, logSeen: new Set(), status: null };
+  const realState = {
+    id: serverId,
+    logSeen: new Set(),
+    status: null,
+    archivedFrom: jobs.get(draftId)?.archivedFrom || null,
+  };
   if (index >= 0) entries.splice(index, 1, [serverId, realState]);
   else entries.push([serverId, realState]);
   jobs.clear();
@@ -3549,7 +3623,8 @@ async function startJob(payload, options = {}) {
       payload,
       pendingDiscovery?.chapterNumbers || payload.includeChapterKeys || [],
     );
-    captureArchiveStart(id, payload, draftState);
+    const sourceArchiveId = options.sourceArchiveId || draftState?.archivedFrom || null;
+    captureArchiveStart(id, payload, draftState, sourceArchiveId);
     if (draftId && jobs.get(draftId)?.draft) convertDraftToServerJob(draftId, id);
     else jobState(id);
     selectJob(id);
@@ -3782,6 +3857,7 @@ async function updateSeries(urlOverride, options = {}) {
     return;
   }
   const key = options.seriesKey || seriesKeyFromUrl(url);
+  const archiveId = options.archiveId || null;
   const values = updateSettings(options.settings || settings);
   if (options.settings) {
     settings = values;
@@ -3848,7 +3924,9 @@ async function updateSeries(urlOverride, options = {}) {
     }
 
     debugClient("info", `Starting ${newKeys.length} chapter${newKeys.length === 1 ? "" : "s"}…`);
+    if (archiveId) markArchiveInJobs(archiveId);
     const draft = createDraftJob({ select: true });
+    draft.archivedFrom = archiveId;
     draft.url = url;
     draft.seriesKey = key;
     draft.settings = { ...values };
@@ -3885,14 +3963,17 @@ async function updateSeries(urlOverride, options = {}) {
     syncActiveDraft();
 
     const payload = buildScrapePayload({ includeChapterKeys: newKeys, seriesKey: key });
-    const started = await startJob(payload);
+    const started = await startJob(payload, { sourceArchiveId: archiveId });
+    if (!started && archiveId) markArchiveVisible(archiveId);
     if (started && options.archiveCacheKey) {
-      const cached = archiveDiscoveryCache.get(options.archiveCacheKey);
-      if (cached) {
-        cached.state = "upToDate";
-        cached.newKeys = [];
-        cached.checkedAt = Date.now();
-      }
+      const cached = archiveDiscoveryCache.get(options.archiveCacheKey) || {
+        checkedAt: Date.now(),
+        discoveryResult: null,
+      };
+      cached.state = "upToDate";
+      cached.newKeys = [];
+      cached.checkedAt = Date.now();
+      archiveDiscoveryCache.set(options.archiveCacheKey, cached);
     }
     if (started) {
       debugClient("info", `Started ${newKeys.length} chapter${newKeys.length === 1 ? "" : "s"}`);
@@ -4160,7 +4241,7 @@ duplicateArchiveBtn.addEventListener("click", () => {
   const match = pendingDuplicate?.matches?.[0];
   closeDuplicateModal();
   if (!match) return;
-  if (match.source === "job" && !archiveRecord(match.id) && jobs.has(match.id)) {
+  if (match.source === "job" && jobs.has(match.id)) {
     selectJob(match.id);
     return;
   }
@@ -4217,6 +4298,7 @@ detailGapsBtn.addEventListener("click", () => {
     seriesKey: snap?.seriesKey || seriesKeyFromUrl(url),
     settings: archiveRecord(activeArchiveId)?.settings,
     includeKeys: currentDetailGapKeys,
+    archiveId: activeArchiveId || jobs.get(activeJobId)?.archivedFrom || null,
   });
 });
 for (const link of [downloadLink, downloadCbzLink]) {

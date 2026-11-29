@@ -18,6 +18,7 @@ const {
   extractChapterNum,
   isChapterAnchor,
   collectCandidateLinks,
+  fetchChapter,
 } = require("../src/scraper/generic");
 const { JobStore } = require("../src/jobs/store");
 const {
@@ -173,6 +174,35 @@ test("collectCandidateLinks finds chapters across the whole page", () => {
     "https://s.com/manga/foo/2",
     "https://s.com/manga/foo/3",
   ]);
+});
+
+test("fetchChapter reports a failed fetch instead of passing empty data to cheerio", async () => {
+  await assert.rejects(
+    () =>
+      fetchChapter("https://site.test/chapter/1", async () => ({
+        error: "ETIMEDOUT",
+        status: undefined,
+        data: "",
+        headers: {},
+      })),
+    /Could not fetch https:\/\/site\.test\/chapter\/1: ETIMEDOUT/,
+  );
+});
+
+test("fetchChapter marks Cloudflare blocks", async () => {
+  const chapter = await fetchChapter("https://site.test/chapter/1", async () => ({
+    status: 403,
+    data: Buffer.from(""),
+    headers: {},
+    cloudflareBlock: true,
+  }));
+  assert.deepStrictEqual(chapter, {
+    images: [],
+    locked: false,
+    blocked: true,
+    notFound: false,
+    title: null,
+  });
 });
 
 test("prepareImage never upscales and preserves original bytes when possible", async () => {

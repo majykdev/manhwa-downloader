@@ -7,7 +7,7 @@ const {
   parseNextChapter,
   isLockedPage,
 } = require("./parse");
-const { fetchWithRetry, fetchPageSmart } = require("./http");
+const { fetchWithRetry, fetchPageSmart, htmlFromFetchResult } = require("./http");
 const { extractCoverUrl, seriesPageUrl } = require("./cover");
 const render = require("./render");
 
@@ -144,18 +144,19 @@ async function walkNext(startUrl, onLog) {
  * rel="next" forward from it) or a series/archive page (collect chapter links).
  * Returns { title, firstChapterUrl, chapters: [{ url, num }], needFirstChapter }
  */
-async function discoverSeries(inputUrl, chapterUrl = null, onLog = () => {}) {
+async function discoverSeries(
+  inputUrl,
+  chapterUrl = null,
+  onLog = () => {},
+  fetchPage = fetchPageSmart,
+) {
   const startUrl = chapterUrl || inputUrl;
 
-  const res = await fetchPageSmart(startUrl, { attempts: 2 });
-  if (res.error) {
-    throw new NotFoundError(`Could not fetch page: ${startUrl} (${res.error})`);
-  }
+  const res = await fetchPage(startUrl, { attempts: 2 });
   if (res.status === 404) {
     throw new NotFoundError(`Page not found: ${startUrl}`);
   }
-  let html = res.data;
-  if (Buffer.isBuffer(html)) html = html.toString("utf8");
+  const html = htmlFromFetchResult(res, startUrl);
   let $ = cheerio.load(html);
 
   const title =
@@ -171,7 +172,7 @@ async function discoverSeries(inputUrl, chapterUrl = null, onLog = () => {}) {
     coverUrl = extractCoverUrl(html, { kind: "generic", baseUrl: seriesUrl });
   } else {
     try {
-      const coverRes = await fetchPageSmart(seriesUrl, { attempts: 2 });
+      const coverRes = await fetchPage(seriesUrl, { attempts: 2 });
       coverUrl = extractCoverUrl(htmlText(coverRes.data), { kind: "generic", baseUrl: seriesUrl });
     } catch {}
     if (!coverUrl && config.JS_RENDER_ENABLED && render.available) {
@@ -303,13 +304,20 @@ async function discoverSeries(inputUrl, chapterUrl = null, onLog = () => {}) {
  * headless browser (lazy-loaded / JS-rendered readers) and extracts the live
  * DOM's image URLs. Returns { images, locked, blocked, notFound, title, rendered }.
  */
-async function fetchChapter(url) {
-  const res = await fetchPageSmart(url, { attempts: 2 });
+async function fetchChapter(url, fetchPage = fetchPageSmart) {
+  const res = await fetchPage(url, { attempts: 2 });
   if (res.status === 404) {
     return { images: [], locked: false, blocked: false, notFound: true, title: null };
   }
-  let html = res.data;
-  if (Buffer.isBuffer(html)) html = html.toString("utf8");
+  let html;
+  try {
+    html = htmlFromFetchResult(res, url);
+  } catch (err) {
+    if (err.cloudflareBlock) {
+      return { images: [], locked: false, blocked: true, notFound: false, title: null };
+    }
+    throw err;
+  }
   let parsedTitle =
     cheerio.load(html)('meta[property="og:title"]').attr("content") || null;
   let images = parseGenericChapterImages(html, url);

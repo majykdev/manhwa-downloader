@@ -7,7 +7,7 @@ const {
   parseSeriesInfo,
   isLockedPage,
 } = require("./parse");
-const { fetchPageSmart, downloadBuffer } = require("./http");
+const { fetchPageSmart, downloadBuffer, htmlFromFetchResult } = require("./http");
 
 const MAX_CHAPTERS = 5000;
 
@@ -47,14 +47,19 @@ function resolveChapterBounds(info, startChapter, endChapter = null) {
  * Falls back to the smallest/largest chapter numbers found in its links,
  * then to walking rel="next" one chapter at a time.
  */
-async function discoverRange(slug, startChapter, onLog = () => {}, endChapter = null) {
+async function discoverRange(
+  slug,
+  startChapter,
+  onLog = () => {},
+  endChapter = null,
+  fetchPage = fetchPageSmart,
+) {
   const baseUrl = `https://asurascans.com/comics/${slug}`;
-  const res = await fetchPageSmart(baseUrl, { attempts: 2 });
+  const res = await fetchPage(baseUrl, { attempts: 2 });
   if (res.status === 404) {
     throw new NotFoundError(`Series not found: ${baseUrl}`);
   }
-  let html = res.data;
-  if (Buffer.isBuffer(html)) html = html.toString("utf8");
+  const html = htmlFromFetchResult(res, baseUrl);
   const info = parseSeriesInfo(html);
   const title = info.title || slug;
   const coverUrl = info.coverUrl || null;
@@ -63,7 +68,7 @@ async function discoverRange(slug, startChapter, onLog = () => {}, endChapter = 
 
   if (lastChapter == null) {
     onLog(`Chapter count not found on series page; walking rel="next" links…`);
-    lastChapter = await walkNext(slug, firstChapter, onLog);
+    lastChapter = await walkNext(slug, firstChapter, onLog, fetchPage);
   }
 
   if (firstChapter > lastChapter) {
@@ -75,13 +80,13 @@ async function discoverRange(slug, startChapter, onLog = () => {}, endChapter = 
   return { title, coverUrl, firstChapter, lastChapter, chapterNumbers: info.chapterNumbers || [] };
 }
 
-async function walkNext(slug, start, onLog) {
+async function walkNext(slug, start, onLog, fetchPage = fetchPageSmart) {
   let n = start;
   for (let hops = 0; hops < MAX_CHAPTERS; hops++) {
-    const res = await fetchPageSmart(chapterUrl(slug, n), { attempts: 1 });
+    const url = chapterUrl(slug, n);
+    const res = await fetchPage(url, { attempts: 1 });
     if (res.status === 404) break;
-    let data = res.data;
-    if (Buffer.isBuffer(data)) data = data.toString("utf8");
+    const data = htmlFromFetchResult(res, url);
     const next = parseNextChapter(data);
     if (!next) break;
     const m = next.match(/\/chapter\/(\d+)/);
@@ -98,21 +103,28 @@ async function walkNext(slug, start, onLog) {
  * Fetch a single chapter page.
  * Returns { images, locked, notFound, title }.
  */
-async function fetchChapter(slug, chapter) {
-  return fetchChapterFromUrl(chapterUrl(slug, chapter));
+async function fetchChapter(slug, chapter, fetchPage = fetchPageSmart) {
+  return fetchChapterFromUrl(chapterUrl(slug, chapter), fetchPage);
 }
 
 function downloadImage(url, onRetry) {
   return downloadBuffer(url, { onRetry });
 }
 
-async function fetchChapterFromUrl(url) {
-  const res = await fetchPageSmart(url, { attempts: 2 });
+async function fetchChapterFromUrl(url, fetchPage = fetchPageSmart) {
+  const res = await fetchPage(url, { attempts: 2 });
   if (res.status === 404) {
     return { images: [], locked: false, notFound: true, title: null };
   }
-  let data = res.data;
-  if (Buffer.isBuffer(data)) data = data.toString("utf8");
+  let data;
+  try {
+    data = htmlFromFetchResult(res, url);
+  } catch (err) {
+    if (err.cloudflareBlock) {
+      return { images: [], locked: false, blocked: true, notFound: false, title: null };
+    }
+    throw err;
+  }
   const images = parseChapterImages(data);
   const locked = images.length === 0 && isLockedPage(data);
   const title = cheerio.load(data)('meta[property="og:title"]').attr("content") || null;
