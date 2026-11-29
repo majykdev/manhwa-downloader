@@ -147,15 +147,70 @@ function normalizeHttpUrl(value, label) {
   }
 }
 
-function normalizeChapterKeys(value) {
+function normalizeChapterKeys(value, { allowPrologue = false } = {}) {
   if (value == null) return null;
   if (!Array.isArray(value)) throw new Error("Chapter keys must be a list.");
   const keys = new Set();
+  const minimum = allowPrologue ? 0 : 1;
   for (const entry of value) {
     const number = logicalChapterNumber(entry);
-    if (number !== null && number > 0) keys.add(number);
+    if (number !== null && number >= minimum) keys.add(number);
   }
   return keys.size > 0 ? [...keys].sort((a, b) => a - b) : null;
+}
+
+function normalizeRetryChapterUrlOverrides(value, allowedKeys = null) {
+  if (value == null) return {};
+  if (typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("Chapter URL overrides must be an object.");
+  }
+  const allowed = allowedKeys ? new Set(allowedKeys.map(Number)) : null;
+  const overrides = {};
+  for (const [key, rawUrl] of Object.entries(value)) {
+    const number = Number(key);
+    if (!Number.isInteger(number) || number < 0) {
+      throw new Error(`Invalid chapter key "${key}".`);
+    }
+    if (allowed && !allowed.has(number)) {
+      throw new Error(`Chapter ${number} is not selected for retry.`);
+    }
+    const url = normalizeHttpUrl(rawUrl, `Chapter ${number}`);
+    if (!url) throw new Error(`Invalid custom chapter URL for chapter ${number}.`);
+    overrides[String(number)] = url;
+  }
+  return overrides;
+}
+
+function chapterSpecKeyForNumber(job, number) {
+  for (const [key, meta] of Object.entries(job.chapterMeta || {})) {
+    if (Number(meta?.number) === number) return key;
+  }
+  if (Object.prototype.hasOwnProperty.call(job.chapterUrls || {}, String(number))) {
+    return String(number);
+  }
+  if (Array.isArray(job.chapterUrls) && Number.isInteger(number) && job.chapterUrls[number]) {
+    return String(number);
+  }
+  return null;
+}
+
+function applyRetryChapterUrlOverrides(job, overrides = {}) {
+  for (const [key, url] of Object.entries(overrides)) {
+    const number = Number(key);
+    const specKey = chapterSpecKeyForNumber(job, number) ?? String(number);
+    if (Array.isArray(job.chapterUrls)) {
+      const index = Number(specKey);
+      if (Number.isInteger(index) && index >= 0) job.chapterUrls[index] = url;
+    } else {
+      if (!job.chapterUrls || typeof job.chapterUrls !== "object") job.chapterUrls = {};
+      job.chapterUrls[specKey] = url;
+    }
+    const meta = job.chapterMeta?.[specKey];
+    if (meta) meta.url = url;
+    if (number === 0) job.prologueUrl = url;
+    if (job.chapterParts) delete job.chapterParts[specKey];
+    if (job.chapters?.[key]) job.chapters[key].url = url;
+  }
 }
 
 function filterJobSpec(spec, keys) {
@@ -831,7 +886,37 @@ function createApiRouter(store) {
       if (job.status !== "complete" && job.status !== "failed") {
         return res.status(409).json({ error: "Job has not finished yet." });
       }
-      if (job.tempCleaned || job.validation?.status === "invalid") {
+      let requestedKeys;
+      try {
+        requestedKeys = normalizeChapterKeys(req.body?.chapterKeys, { allowPrologue: true });
+      } catch (err) {
+        return res.status(400).json({ error: err.message });
+      }
+      const rebuilding = Boolean(job.tempCleaned || job.validation?.status === "invalid");
+      const allKeys = Object.keys(job.chapters || {})
+        .map(Number)
+        .filter((number) => Number.isFinite(number));
+      const retryable = rebuilding ? allKeys : store.findRetryable(job, requestedKeys);
+      if (!rebuilding && retryable.length === 0) {
+        return res
+          .status(409)
+          .json({ error: "No retryable chapters. Use resume for unfinished work." });
+      }
+      let overrides;
+      try {
+        overrides = normalizeRetryChapterUrlOverrides(
+          req.body?.chapterUrlOverrides,
+          rebuilding ? allKeys : retryable,
+        );
+      } catch (err) {
+        return res.status(400).json({ error: err.message });
+      }
+      const overrideCount = Object.keys(overrides).length;
+      if (overrideCount > 0) {
+        applyRetryChapterUrlOverrides(job, overrides);
+        store.pushLog(job, `Replaced ${overrideCount} chapter link(s) before retry…`);
+      }
+      if (rebuilding) {
         job.tempCleaned = false;
         job.resumable = false;
         job.hasPrologue = false;
@@ -858,18 +943,6 @@ function createApiRouter(store) {
         setImmediate(() => runJob(store, job));
         res.status(202).json({ jobId: job.id });
         return;
-      }
-      let requestedKeys;
-      try {
-        requestedKeys = normalizeChapterKeys(req.body?.chapterKeys);
-      } catch (err) {
-        return res.status(400).json({ error: err.message });
-      }
-      const retryable = store.findRetryable(job, requestedKeys);
-      if (retryable.length === 0) {
-        return res
-          .status(409)
-          .json({ error: "No retryable chapters. Use resume for unfinished work." });
       }
       job.resumable = false;
       store.markQueued(job);
@@ -1088,6 +1161,8 @@ module.exports = {
   makeGenericPreview,
   normalizeChapterEdits,
   normalizeChapterKeys,
+  normalizeRetryChapterUrlOverrides,
+  applyRetryChapterUrlOverrides,
   normalizeExcludedPartKeys,
   filterJobSpec,
   discoveryChapterNumbers,

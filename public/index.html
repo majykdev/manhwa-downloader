@@ -452,16 +452,45 @@
     }
     .retry-row {
       display: flex;
-      align-items: flex-start;
-      gap: 9px;
+      flex-direction: column;
+      gap: 7px;
       padding: 8px 10px;
       border-bottom: 1px solid var(--border);
       font-size: 12px;
     }
     .retry-row:last-child { border-bottom: none; }
-    .retry-row input { margin-top: 2px; accent-color: var(--accent); }
-    .retry-row span { min-width: 0; overflow-wrap: anywhere; }
+    .retry-main {
+      display: flex;
+      align-items: flex-start;
+      gap: 9px;
+    }
+    .retry-main input { margin-top: 2px; accent-color: var(--accent); }
+    .retry-main span { min-width: 0; overflow-wrap: anywhere; }
     .retry-row small { display: block; color: var(--muted); font-size: 11px; }
+    .retry-link {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding-left: 22px;
+    }
+    .retry-link input {
+      flex: 1;
+      min-width: 0;
+      background: #0b0a10;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      color: var(--text);
+      font-size: 11px;
+      padding: 6px 8px;
+    }
+    .retry-reset {
+      background: transparent;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      color: var(--muted);
+      font-size: 10px;
+      padding: 6px 8px;
+    }
     .settings-btn {
       position: absolute;
       top: 22px;
@@ -1483,10 +1512,11 @@
     <div class="modal-backdrop hidden" id="retry-modal" role="dialog" aria-modal="true" aria-labelledby="retry-modal-title">
       <div class="modal wide">
         <h2 id="retry-modal-title">Retry failed chapters</h2>
-        <p>Select the chapters to fetch again. Other chapters stay as they are.</p>
+        <p id="retry-modal-desc">Select the chapters to fetch again, or replace a chapter link below. Other chapters stay as they are.</p>
         <div class="retry-list" id="retry-list"></div>
         <div class="modal-actions">
           <button type="button" class="secondary" id="retry-cancel">Cancel</button>
+          <button type="button" class="secondary" id="retry-rescan">Rescan failed chapters</button>
           <button type="button" id="retry-selected">Retry selected</button>
         </div>
       </div>

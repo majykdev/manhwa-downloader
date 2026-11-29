@@ -9,6 +9,8 @@ const {
   makeGenericPreview,
   normalizeChapterEdits,
   normalizeChapterKeys,
+  normalizeRetryChapterUrlOverrides,
+  applyRetryChapterUrlOverrides,
   normalizeExcludedPartKeys,
   filterJobSpec,
   discoveryChapterNumbers,
@@ -215,4 +217,51 @@ test("image resolution settings normalize to fixed steps", () => {
   assert.strictEqual(normalizeImageResolutionScale("1.9"), 2);
   assert.strictEqual(normalizeImageResolutionScale(5), 2);
   assert.strictEqual(normalizeImageResolutionScale("bad"), 1);
+});
+
+test("retry URL overrides validate keys and http(s) links", () => {
+  const overrides = normalizeRetryChapterUrlOverrides(
+    { 2: " https://example.com/chapter/2 " },
+    [2],
+  );
+  assert.deepStrictEqual(overrides, { 2: "https://example.com/chapter/2" });
+  assert.deepStrictEqual(normalizeRetryChapterUrlOverrides(null, [2]), {});
+  assert.throws(
+    () => normalizeRetryChapterUrlOverrides({ 3: "https://example.com/3" }, [2]),
+    /not selected/,
+  );
+  assert.throws(
+    () => normalizeRetryChapterUrlOverrides({ 2: "ftp://example.com/2" }, [2]),
+    /Invalid custom chapter URL/,
+  );
+  assert.deepStrictEqual(normalizeRetryChapterKeysWithPrologue(), [0, 1]);
+});
+
+function normalizeRetryChapterKeysWithPrologue() {
+  return normalizeChapterKeys([0, 1], { allowPrologue: true });
+}
+
+test("applying a retry URL override replaces a single chapter link and clears Atsu parts", () => {
+  const job = {
+    chapterUrls: ["https://atsu.moe/read/a/1a", "https://atsu.moe/read/a/2"],
+    chapterMeta: [
+      { number: 1, url: "https://atsu.moe/read/a/1a" },
+      { number: 2, url: "https://atsu.moe/read/a/2" },
+    ],
+    chapterParts: {
+      0: ["https://atsu.moe/read/a/1a", "https://atsu.moe/read/a/1b"],
+      1: ["https://atsu.moe/read/a/2"],
+    },
+    chapters: {
+      1: { status: "skipped", reason: "locked/premium" },
+    },
+  };
+
+  applyRetryChapterUrlOverrides(job, { 1: "https://example.com/replacement/1" });
+
+  assert.strictEqual(job.chapterUrls[0], "https://example.com/replacement/1");
+  assert.strictEqual(job.chapterMeta[0].url, "https://example.com/replacement/1");
+  assert.strictEqual(job.chapterParts[0], undefined);
+  assert.strictEqual(job.chapters[1].url, "https://example.com/replacement/1");
+  assert.strictEqual(job.chapterUrls[1], "https://atsu.moe/read/a/2");
 });

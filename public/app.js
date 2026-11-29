@@ -72,8 +72,10 @@ const detailGapsBox = document.getElementById("detail-gaps");
 const detailGapsText = document.getElementById("detail-gaps-text");
 const detailGapsBtn = document.getElementById("detail-gaps-btn");
 const retryModal = document.getElementById("retry-modal");
+const retryModalDesc = document.getElementById("retry-modal-desc");
 const retryListBox = document.getElementById("retry-list");
 const retryCancelBtn = document.getElementById("retry-cancel");
+const retryRescanBtn = document.getElementById("retry-rescan");
 const retrySelectedBtn = document.getElementById("retry-selected");
 const duplicateModal = document.getElementById("duplicate-modal");
 const duplicateText = document.getElementById("duplicate-text");
@@ -896,7 +898,10 @@ function renderReviewChapters() {
   const rows = [];
   const rowHtml = (chapter, part = false) => {
     const url = chapter.customUrl || chapter.url || "";
-    const badge = chapter.added ? "Added" : chapter.customUrl ? "Custom" : "";
+    const rescanTarget = Boolean(
+      reviewState.includeKeys?.some((key) => Number(key) === Number(chapter.number)),
+    );
+    const badge = chapter.added ? "Added" : chapter.customUrl ? "Custom" : rescanTarget ? "Rescan" : "";
     const enabled = part ? isPartEnabled(chapter.key) : true;
     const toggle = part
       ? `<label class="part-toggle"><input type="checkbox" data-part-toggle="${escapeHtml(chapter.key)}" ${enabled ? "checked" : ""} />Include</label>`
@@ -1074,6 +1079,9 @@ function buildScrapePayload(overrides = {}) {
       })),
     coverUrl: reviewState.appliedCoverUrl || reviewState.detectedCoverUrl || undefined,
     coverToken: reviewState.coverToken || undefined,
+    ...(Array.isArray(reviewState.includeKeys) && reviewState.includeKeys.length > 0
+      ? { includeChapterKeys: [...reviewState.includeKeys] }
+      : {}),
     ...overrides,
   };
   if (sourceState) {
@@ -1702,7 +1710,11 @@ function renderDetail(snap, state, { archived = false } = {}) {
     hide(resumeBox);
   }
 
-  if (!archived && snap.status === "complete" && (snap.tempCleaned || snap.retryable?.length > 0)) {
+  if (
+    !archived &&
+    (snap.status === "complete" || snap.status === "failed") &&
+    (snap.tempCleaned || snap.retryable?.length > 0)
+  ) {
     show(retryBox);
     retryBtn.textContent = snap.tempCleaned
       ? "Rebuild PDF from source"
@@ -1712,8 +1724,8 @@ function renderDetail(snap, state, { archived = false } = {}) {
   }
 
   const detailUrl = archived
-    ? archiveRecord(activeArchiveId)?.url || urlInput.value
-    : jobs.get(activeJobId)?.url || urlInput.value;
+    ? archiveRecord(activeArchiveId)?.url || snap.url || urlInput.value
+    : jobs.get(activeJobId)?.url || snap.url || urlInput.value;
   if (snap.status === "complete" || snap.status === "failed") {
     renderDetailGaps(snap, detailUrl);
   } else {
@@ -2081,6 +2093,7 @@ function sanitizeArchiveDetail(snap) {
   const meta = archiveMetadataFromSnapshot(snap);
   return {
     id: snap.id || null,
+    url: snap.url || null,
     title: snap.title || null,
     slug: snap.slug || null,
     kind: snap.kind || null,
@@ -2114,6 +2127,7 @@ function sanitizeArchiveDetail(snap) {
     providers: meta.providers ?? [],
     providerIds: meta.providerIds ?? [],
     sourceUrls: meta.sourceUrls ?? [],
+    chapterUrls: cloneValue(snap.chapterUrls || {}),
     settingsSnapshot: meta.settingsSnapshot ?? (snap.settings ? { ...snap.settings } : null),
     pdfPageCount: meta.pdfPageCount ?? 0,
     cbzEntryCount: meta.cbzEntryCount ?? 0,
@@ -3708,6 +3722,7 @@ function reviewFromDiscovery(result) {
     token: result.discoveryToken,
     chapters: (result.chapters || []).map((chapter) => ({ ...chapter })),
     overrides: {},
+    includeKeys: null,
     detectedCoverUrl,
     appliedCoverUrl: null,
   };
@@ -3923,7 +3938,12 @@ async function updateSeries(urlOverride, options = {}) {
       return;
     }
 
-    debugClient("info", `Starting ${newKeys.length} chapter${newKeys.length === 1 ? "" : "s"}…`);
+    debugClient(
+      "info",
+      options.reviewOnly
+        ? `Rescanned ${newKeys.length} chapter${newKeys.length === 1 ? "" : "s"}; waiting for review…`
+        : `Starting ${newKeys.length} chapter${newKeys.length === 1 ? "" : "s"}…`,
+    );
     if (archiveId) markArchiveInJobs(archiveId);
     const draft = createDraftJob({ select: true });
     draft.archivedFrom = archiveId;
@@ -3934,10 +3954,18 @@ async function updateSeries(urlOverride, options = {}) {
     pendingDiscovery = result;
     const detectedCoverUrl = isValidHttpUrl(result.coverUrl || "") ? result.coverUrl : "";
     const savedCover = isValidHttpUrl(current.coverUrl || "") ? current.coverUrl : null;
+    const wanted = new Set(newKeys);
+    const reviewOverrides = {};
+    for (const [chapterKey, chapterUrl] of Object.entries(options.chapterUrlOverrides || {})) {
+      if (wanted.has(Number(chapterKey))) reviewOverrides[String(chapterKey)] = chapterUrl;
+    }
     reviewState = {
       token: result.discoveryToken,
-      chapters: (result.chapters || []).map((chapter) => ({ ...chapter })),
-      overrides: {},
+      chapters: (result.chapters || [])
+        .map((chapter) => ({ ...chapter }))
+        .filter((chapter) => !options.reviewOnly || wanted.has(Number(chapter.number))),
+      overrides: reviewOverrides,
+      includeKeys: options.reviewOnly ? [...newKeys] : null,
       detectedCoverUrl,
       appliedCoverUrl: savedCover,
       coverToken: current.coverToken || null,
@@ -3948,7 +3976,6 @@ async function updateSeries(urlOverride, options = {}) {
     hide(firstChapterBox);
     hide(sourceControls);
     hide(sourcesAuto);
-    hide(sourcesPanel);
     reviewCoverUrlInput.value = savedCover || detectedCoverUrl;
     setCoverApplyStatus(
       reviewState.coverToken
@@ -3961,6 +3988,13 @@ async function updateSeries(urlOverride, options = {}) {
       Boolean(reviewState.coverToken || savedCover || detectedCoverUrl),
     );
     syncActiveDraft();
+    if (options.reviewOnly) {
+      renderReviewChapters();
+      show(sourcesPanel);
+      showTemporaryDetailStatus("Review failed chapters");
+      return true;
+    }
+    hide(sourcesPanel);
 
     const payload = buildScrapePayload({ includeChapterKeys: newKeys, seriesKey: key });
     const started = await startJob(payload, { sourceArchiveId: archiveId });
@@ -4012,27 +4046,53 @@ async function continueJob(id = activeJobId) {
   }
 }
 
+function retryChapterLabel(number, chapter) {
+  if (Number(number) === 0) return "Prologue";
+  const raw = String(chapter?.label ?? number).trim();
+  if (/^\d+$/.test(raw)) return `Chapter ${raw}`;
+  return /^(chapter|prologue)\b/i.test(raw) ? raw : `Chapter ${raw || number}`;
+}
+
 function openRetryModal() {
   if (!activeJobId) return;
   const snap = jobs.get(activeJobId)?.snap;
   if (!snap) return;
-  if (snap.tempCleaned) {
-    retryJob([], true);
-    return;
-  }
-  const retryable = snap.retryable || [];
-  if (retryable.length === 0) return;
+  const rebuilding = Boolean(snap.tempCleaned);
   const chapters = snap.chapters || [];
-  retryListBox.innerHTML = retryable
+  const retryable = snap.retryable || [];
+  const numbers = rebuilding
+    ? chapters
+        .map((chapter) => Number(chapter.chapter ?? chapter.number))
+        .filter((number) => Number.isFinite(number))
+    : retryable.map(Number);
+  if (numbers.length === 0) return;
+  retryModalDesc.textContent = rebuilding
+    ? "Replace any chapter link before rebuilding from source. Other settings stay the same."
+    : "Select the chapters to fetch again, or replace a chapter link below. Other chapters stay as they are.";
+  retryRescanBtn.classList.toggle("hidden", rebuilding);
+  retryListBox.innerHTML = numbers
     .map((number) => {
       const chapter = chapters.find(
         (entry) => Number(entry.chapter) === Number(number) || Number(entry.number) === Number(number),
       );
-      const label = chapter?.label ?? number;
-      const reason = chapter?.reason || "skipped";
-      return `<label class="retry-row"><input type="checkbox" value="${escapeHtml(number)}" checked /><span>${escapeHtml(/^(chapter|prologue)\b/i.test(String(label)) ? label : `Chapter ${label}`)}<small>${escapeHtml(reason)}</small></span></label>`;
+      const url = chapter?.url || "";
+      const label = retryChapterLabel(number, chapter);
+      const reason = rebuilding ? "Rebuild from source" : chapter?.reason || "skipped";
+      return `<div class="retry-row" data-number="${escapeHtml(number)}">
+        <label class="retry-main"><input type="checkbox" data-retry-key value="${escapeHtml(number)}" checked /><span>${escapeHtml(label)}<small>${escapeHtml(reason)}</small></span></label>
+        <div class="retry-link">
+          <input class="retry-url-input" type="url" data-original="${escapeHtml(url)}" value="${escapeHtml(url)}" placeholder="No saved direct link" aria-label="${escapeHtml(label)} URL" />
+          <button type="button" class="retry-reset" data-reset-url>Reset</button>
+        </div>
+      </div>`;
     })
     .join("");
+  for (const button of retryListBox.querySelectorAll("[data-reset-url]")) {
+    button.addEventListener("click", () => {
+      const input = button.closest(".retry-row")?.querySelector(".retry-url-input");
+      if (input) input.value = input.dataset.original || "";
+    });
+  }
   rememberModalFocus();
   show(retryModal);
   retrySelectedBtn.focus();
@@ -4043,20 +4103,52 @@ function closeRetryModal() {
   restoreModalFocus();
 }
 
-async function retryJob(chapterKeys = null, rebuild = false) {
+function readRetryRows({ requireSelection = true } = {}) {
+  const chapterKeys = [];
+  const chapterUrlOverrides = {};
+  for (const row of retryListBox.querySelectorAll(".retry-row")) {
+    const checkbox = row.querySelector("[data-retry-key]");
+    const input = row.querySelector(".retry-url-input");
+    if (!checkbox || !input) continue;
+    const checked = checkbox.checked;
+    if (checked) chapterKeys.push(Number(checkbox.value));
+    const value = input.value.trim();
+    const original = input.dataset.original || "";
+    if (value && !isValidHttpUrl(value)) {
+      setError("Chapter link must be a valid http(s) URL.");
+      input.focus();
+      return null;
+    }
+    if (value && value !== original && (!requireSelection || checked)) {
+      chapterUrlOverrides[checkbox.value] = value;
+    }
+  }
+  if (requireSelection && chapterKeys.length === 0) {
+    setError("Select at least one chapter to retry.");
+    return null;
+  }
+  return { chapterKeys, chapterUrlOverrides };
+}
+
+async function retryJob(chapterKeys = null, options = {}) {
   if (!activeJobId) return;
   const jobId = activeJobId;
+  const settings = typeof options === "boolean" ? { rebuild: options } : options || {};
+  const rebuild = Boolean(settings.rebuild);
+  const chapterUrlOverrides = settings.chapterUrlOverrides || {};
   retryBtn.disabled = true;
   retryBtn.textContent = "Retrying…";
   retrySelectedBtn.disabled = true;
+  retryRescanBtn.disabled = true;
   try {
-    const body = rebuild || !chapterKeys || chapterKeys.length === 0
-      ? undefined
-      : { chapterKeys };
+    const body = {};
+    if (chapterKeys && chapterKeys.length > 0) body.chapterKeys = chapterKeys;
+    if (Object.keys(chapterUrlOverrides).length > 0) body.chapterUrlOverrides = chapterUrlOverrides;
+    const hasBody = Object.keys(body).length > 0;
     const res = await fetch(`/api/jobs/${jobId}/retry`, {
       method: "POST",
-      headers: body ? { "Content-Type": "application/json" } : undefined,
-      body: body ? JSON.stringify(body) : undefined,
+      headers: hasBody ? { "Content-Type": "application/json" } : undefined,
+      body: hasBody ? JSON.stringify(body) : undefined,
     });
     const result = await readJson(res);
     if (!res.ok) {
@@ -4079,6 +4171,40 @@ async function retryJob(chapterKeys = null, rebuild = false) {
     retryBtn.disabled = false;
     retryBtn.textContent = "Retry skipped chapters";
     retrySelectedBtn.disabled = false;
+    retryRescanBtn.disabled = false;
+  }
+}
+
+async function rescanFailedChapters() {
+  if (!activeJobId) return;
+  const state = jobs.get(activeJobId);
+  const snap = state?.snap;
+  if (!snap) return;
+  const failed = (snap.retryable || []).map(Number);
+  if (failed.length === 0) return;
+  const selection = readRetryRows({ requireSelection: false });
+  if (!selection) return;
+  const url = snap.url || state?.url || urlInput.value;
+  if (!url) {
+    setError("This job has no series link to rescan.");
+    return;
+  }
+  retryRescanBtn.disabled = true;
+  closeRetryModal();
+  clearError();
+  try {
+    const opened = await updateSeries(url, {
+      title: snap.title,
+      seriesKey: snap.seriesKey || seriesKeyFromUrl(url),
+      settings: snap.settingsSnapshot || snap.settings || settings,
+      includeKeys: failed,
+      chapterUrlOverrides: selection.chapterUrlOverrides,
+      reviewOnly: true,
+      archiveId: state?.archivedFrom || null,
+    });
+    if (opened) ensurePolling();
+  } finally {
+    retryRescanBtn.disabled = false;
   }
 }
 
@@ -4272,15 +4398,15 @@ importStartBtn.addEventListener("click", () => importUrlList());
 
 retryBtn.addEventListener("click", () => openRetryModal());
 retryCancelBtn.addEventListener("click", () => closeRetryModal());
+retryRescanBtn.addEventListener("click", () => rescanFailedChapters());
 retrySelectedBtn.addEventListener("click", () => {
-  const chapterKeys = [...retryListBox.querySelectorAll('input[type="checkbox"]:checked')].map((input) =>
-    Number(input.value),
-  );
-  if (chapterKeys.length === 0) {
-    setError("Select at least one chapter to retry.");
-    return;
-  }
-  retryJob(chapterKeys);
+  const selection = readRetryRows();
+  if (!selection) return;
+  const rebuilding = Boolean(jobs.get(activeJobId)?.snap?.tempCleaned);
+  retryJob(selection.chapterKeys, {
+    rebuild: rebuilding,
+    chapterUrlOverrides: selection.chapterUrlOverrides,
+  });
 });
 resumeBtn.addEventListener("click", () => continueJob());
 coverFileInput.addEventListener("change", () => {

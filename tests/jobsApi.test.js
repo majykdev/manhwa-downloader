@@ -240,5 +240,27 @@ test("retry validates chapter keys and rejects chapters that cannot be retried",
     const noRetryable = await fetch(`${base}/api/jobs/${noWork.id}/retry`, { method: "POST" });
     assert.strictEqual(noRetryable.status, 409);
     assert.match((await noRetryable.json()).error, /No retryable chapters/);
+
+    const invalidLink = await fetch(`${base}/api/jobs/${lockedLast.id}/retry`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chapterKeys: [2],
+        chapterUrlOverrides: { 2: "ftp://example.com/chapter/2" },
+      }),
+    });
+    assert.strictEqual(invalidLink.status, 400);
+    assert.match((await invalidLink.json()).error, /Invalid custom chapter URL/);
+
+    const unselectedLink = await fetch(`${base}/api/jobs/${lockedLast.id}/retry`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chapterKeys: [2],
+        chapterUrlOverrides: { 3: "https://example.com/chapter/3" },
+      }),
+    });
+    assert.strictEqual(unselectedLink.status, 400);
+    assert.match((await unselectedLink.json()).error, /not selected/);
   });
 });

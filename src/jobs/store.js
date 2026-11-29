@@ -141,6 +141,22 @@ class JobStore {
       }
     }
     const chapterData = Object.values(j.chapters || {});
+    const chapterUrls = normalizeChapterUrlMap(j.chapterUrls);
+    const chapterParts = normalizeChapterPartsMap(j.chapterParts);
+    const urlForChapter = (number) => {
+      if (chapterUrls[String(number)]) return chapterUrls[String(number)];
+      for (const [key, meta] of Object.entries(j.chapterMeta || {})) {
+        if (Number(meta?.number) === number && chapterUrls[key]) return chapterUrls[key];
+      }
+      return null;
+    };
+    const partsForChapter = (number) => {
+      if (chapterParts[String(number)]) return chapterParts[String(number)];
+      for (const [key, meta] of Object.entries(j.chapterMeta || {})) {
+        if (Number(meta?.number) === number && chapterParts[key]) return chapterParts[key];
+      }
+      return null;
+    };
     const providerNames = uniqueStrings([
       ...(j.providers || []).map((p) => p.name || p.provider || p),
       ...chapterData.map((data) => data.provider),
@@ -151,6 +167,7 @@ class JobStore {
     ]);
     return {
       id: j.id,
+      url: j.url || null,
       status: j.status,
       phase: j.phase,
       resumable: Boolean(j.resumable && getResumableKeys(j).length > 0),
@@ -179,8 +196,16 @@ class JobStore {
       locked: j.locked,
       completedChapters: completed,
       retryable: getRetryable(j),
+      chapterUrls,
+      chapterParts,
       chapters: Object.entries(j.chapters)
-        .map(([ch, data]) => ({ chapter: Number(ch), ...data }))
+        .map(([ch, data]) => ({
+          chapter: Number(ch),
+          ...data,
+          url: urlForChapter(Number(ch)),
+          sourceParts: partsForChapter(Number(ch)),
+          sourcePartCount: partsForChapter(Number(ch))?.length || 0,
+        }))
         .sort((a, b) => a.chapter - b.chapter),
       log: j.log.slice(-100),
       lastLogId: j.logSeq,
@@ -532,6 +557,31 @@ function getRetryable(job, chapterKeys = null) {
 
 function uniqueStrings(values) {
   return [...new Set(values.filter(Boolean).map(String))];
+}
+
+function normalizeChapterUrlMap(value) {
+  const urls = {};
+  if (Array.isArray(value)) {
+    value.forEach((url, index) => {
+      if (typeof url === "string" && url.trim()) urls[String(index)] = url;
+    });
+  } else if (value && typeof value === "object") {
+    for (const [key, url] of Object.entries(value)) {
+      if (typeof url === "string" && url.trim()) urls[String(key)] = url;
+    }
+  }
+  return urls;
+}
+
+function normalizeChapterPartsMap(value) {
+  const parts = {};
+  if (!value || typeof value !== "object") return parts;
+  for (const [key, urls] of Object.entries(value)) {
+    if (!Array.isArray(urls)) continue;
+    const cleaned = urls.filter((url) => typeof url === "string" && url.trim());
+    if (cleaned.length > 0) parts[String(key)] = cleaned;
+  }
+  return parts;
 }
 
 function sourceUrlsFromJob(job) {

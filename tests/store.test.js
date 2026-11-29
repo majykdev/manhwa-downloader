@@ -38,6 +38,38 @@ test("user pause exposes a paused snapshot and blocks waiters until resumed", as
   assert.strictEqual(store.snapshot(job.id).paused, false);
 });
 
+test("snapshot exposes source links for skipped chapters", (t) => {
+  const store = new JobStore({ persist: false, restore: false });
+  t.after(() => clearInterval(store._ticker));
+  const job = store.create({
+    url: "https://example.com/series",
+    chapterUrls: {
+      1: "https://example.com/chapter/1",
+      2: "https://example.com/chapter/2",
+    },
+    chapterParts: {
+      2: ["https://example.com/chapter/2a", "https://example.com/chapter/2b"],
+    },
+    chapters: {
+      2: { status: "skipped", reason: "locked/premium" },
+    },
+  });
+
+  const snap = store.snapshot(job.id);
+  assert.strictEqual(snap.url, "https://example.com/series");
+  assert.strictEqual(snap.chapterUrls[1], "https://example.com/chapter/1");
+  assert.strictEqual(snap.chapters[0].url, "https://example.com/chapter/2");
+  assert.strictEqual(snap.chapters[0].sourcePartCount, 2);
+  assert.deepStrictEqual(snap.retryable, [2]);
+
+  const indexed = store.create({
+    chapterUrls: ["https://example.com/chapter/1"],
+    chapterMeta: [{ number: 1 }],
+    chapters: { 1: { status: "skipped", reason: "locked/premium" } },
+  });
+  assert.strictEqual(store.snapshot(indexed.id).chapters[0].url, "https://example.com/chapter/1");
+});
+
 test("clearJobTempFiles removes temp images but keeps the final PDF", (t) => {
   const { dir, pdfPath } = makeArtifacts();
   const partialPath = path.join(dir, "partial-1.pdf");

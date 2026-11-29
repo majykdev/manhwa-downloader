@@ -381,7 +381,10 @@ server restart.
 
 Locked/premium, captcha, and 403/429/503/520 chapters are retried automatically
 during a job, including the final chapter. Any that still fail remain selectable
-in the retry dialog with their reason shown.
+in the retry dialog with their reason shown. The retry dialog also accepts a
+replacement chapter URL; replacing a combined Atsu chapter uses only that single
+link. **Rescan failed chapters** re-runs discovery, opens the review list with only
+the failed chapters, and starts only after you choose **Start export**.
 </details>
 
 </details>
@@ -506,7 +509,7 @@ shared store before scaling horizontally.
 | `POST` | `/api/covers` | Body `{ "dataUrl": "data:image/jpeg;base64,..." }` → `{ "coverToken" }` for a locally uploaded cover image. |
 | `POST` | `/api/scrape` | Body `{ "discoveryToken": "...", "chapterUrlOverrides": {}, "addedChapters": [{ "number": 58, "url": "..." }], "coverUrl": "...", "coverToken": "...", "includeChapterKeys": [58, 59], "seriesKey": "asura:example", "sourceOrder": [], "enabledSourceIds": [], "chapterOverrides": {}, "settings": { ... } }` → `{ "jobId" }`. Also accepts the legacy direct-url body. `includeChapterKeys` exports only those logical chapters. Responds `422 NEED_FIRST_CHAPTER` when no chapter list is found and `400` when no chapter matches the range. |
 | `POST` | `/api/jobs/:id/continue` | Resumes a saved job from its last completed chapters, including jobs interrupted by a restart. |
-| `POST` | `/api/jobs/:id/retry` | Re-scrapes selected skipped chapters, including locked/premium and rate-limited chapters, and rebuilds the selected PDF/CBZ outputs using the current job settings. Body `{ "chapterKeys": [3, 7] }` is optional. |
+| `POST` | `/api/jobs/:id/retry` | Re-scrapes selected skipped chapters, including locked/premium and rate-limited chapters, and rebuilds the selected PDF/CBZ outputs using the current job settings. Body `{ "chapterKeys": [3, 7], "chapterUrlOverrides": { "3": "https://example.com/chapter/3" } }` is optional. |
 | `POST` | `/api/jobs/:id/pause` | Pauses a running job and returns a paused snapshot. |
 | `POST` | `/api/jobs/:id/resume` | Resumes a paused job. |
 | `GET` | `/api/jobs/:id` | Job snapshot: phase, status, chapter progress, completed count, pages, skips, log, speed/throttle state, settings, provider names/IDs, source URLs, artifact paths/sizes/counts, validation state, warnings, and PDF/CBZ download URLs. |
